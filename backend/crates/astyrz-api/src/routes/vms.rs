@@ -178,30 +178,48 @@ pub async fn detail(
 ) -> ApiResult<Json<Value>> {
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
-    let provider = state.provider_for(&node).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
 
-    let live = provider.guest_status(&node_name, vm.vmid as u32).await.ok();
-    let config = provider.guest_config(&node_name, vm.vmid as u32).await.ok();
+    // A node that is unreachable (network, revoked token, Proxmox restarting) must not turn the
+    // whole server page into a 500. The inventory rows are authoritative; live data is a bonus.
+    let provider = match state.provider_for(&node).await {
+        Ok(p) => Some(p),
+        Err(e) => {
+            tracing::warn!(vm = %vm.id, node = %node.name, error = %e.message, "node provider unavailable; serving inventory only");
+            None
+        }
+    };
+
+    let live = match &provider {
+        Some(p) => p.guest_status(&node_name, vm.vmid as u32).await.ok(),
+        None => None,
+    };
+    let config = match &provider {
+        Some(p) => p.guest_config(&node_name, vm.vmid as u32).await.ok(),
+        None => None,
+    };
     let ips = store_vms::list_ips(state.db.pool(), vm.id).await?;
     let recent = operations::list_for_vm(state.db.pool(), vm.id, 10, 0).await?;
 
     // Guest-reported addresses come straight from the QEMU agent on the node. They are real
     // observations, clearly labelled as such, so a VM whose address lives outside the panel's
     // own inventory still shows what the guest actually uses.
-    let guest_network = match provider.agent_interfaces(&node_name, vm.vmid as u32).await {
-        Ok(ifaces) => Some(
-            ifaces
-                .into_iter()
-                .filter(|i| !i.addresses.is_empty())
-                .collect::<Vec<_>>(),
-        ),
-        // The agent may be missing or the guest off: addresses are a fallback layer, so
-        // this is worth a log line, never an error to the customer.
-        Err(e) => {
-            tracing::warn!(vm = %vm.id, vmid = vm.vmid, error = %e, "guest agent interfaces unavailable");
-            None
-        }
+    let guest_network = match &provider {
+        Some(p) => match p.agent_interfaces(&node_name, vm.vmid as u32).await {
+            Ok(ifaces) => Some(
+                ifaces
+                    .into_iter()
+                    .filter(|i| !i.addresses.is_empty())
+                    .collect::<Vec<_>>(),
+            ),
+            // The agent may be missing or the guest off: addresses are a fallback layer, so
+            // this is worth a log line, never an error to the customer.
+            Err(e) => {
+                tracing::warn!(vm = %vm.id, vmid = vm.vmid, error = %e, "guest agent interfaces unavailable");
+                None
+            }
+        },
+        None => None,
     };
 
     // An operator needs to know whose machine they are about to touch. Customers never see

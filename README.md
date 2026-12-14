@@ -35,6 +35,23 @@ Two portals share one backend:
 | Database | PostgreSQL 14+ (17 recommended) |
 | Front door | nginx + certbot, or any reverse proxy |
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Servers](docs/screenshots/servers.png) |
+| **Dashboard** — fleet at a glance, own resources only | **Servers** — live state per VM |
+| ![Server overview](docs/screenshots/server-overview.png) | ![Reinstall](docs/screenshots/server-reinstall.png) |
+| **Server overview** — live metrics, quick actions | **Reinstall** — multi-OS image picker |
+| ![Admin nodes](docs/screenshots/admin-nodes.png) | ![Admin audit](docs/screenshots/admin-audit.png) |
+| **Admin → Nodes** — Proxmox fleet and health | **Admin → Audit** — every privileged action |
+| ![Light theme](docs/screenshots/dashboard-light.png) | ![Mobile](docs/screenshots/mobile-dashboard.png) |
+| **Light theme** | **Mobile** (390 px) |
+
+More in [`docs/screenshots`](docs/screenshots) (login, power, networking, firewall, snapshots,
+backups, storage, admin customers/plans/OS images, account security, mobile pages). All captures
+come from a demo database with fictional data.
+
 ## Features
 
 * Power operations (start, shutdown, reboot, stop, reset, pause, suspend) with lock detection and

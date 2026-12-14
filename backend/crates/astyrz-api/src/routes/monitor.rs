@@ -138,17 +138,33 @@ pub async fn vm_metrics(
     auth.require_vm_access(vm.customer_id)?;
 
     let node = state.node_by_id(vm.node_id).await?;
-    let provider = state.provider_for(&node).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
     let timeframe = norm_timeframe(q.timeframe.as_deref());
 
-    let points = provider.rrd(&node_name, vm.vmid as u32, timeframe).await?;
+    // Metrics are a convenience, not the source of truth. A node that is rebooting, unreachable
+    // or whose token was rotated must return an empty series with `available: false` instead of
+    // failing the server page with a 500.
+    let (points, available, reason) = match state.provider_for(&node).await {
+        Ok(provider) => match provider.rrd(&node_name, vm.vmid as u32, timeframe).await {
+            Ok(p) => (p, true, None),
+            Err(e) => {
+                tracing::warn!(vm = %vm.id, vmid = vm.vmid, error = %e, "RRD metrics unavailable");
+                (Vec::new(), false, Some("Metrics are temporarily unavailable from the node."))
+            }
+        },
+        Err(e) => {
+            tracing::warn!(vm = %vm.id, node = %node.name, error = %e.message, "node provider unavailable for metrics");
+            (Vec::new(), false, Some("The node is not reachable right now."))
+        }
+    };
 
     Ok(Json(json!({
         "timeframe": timeframe,
         "vm": { "id": vm.id, "vmid": vm.vmid, "name": vm.name },
         // Allocated is what was sold; it is not "usage".
         "allocated": { "vcpus": vm.vcpus, "memory_mib": vm.memory_mib, "disk_gib": vm.disk_gib },
+        "available": available,
+        "reason": reason,
         "points": points,
     })))
 }
