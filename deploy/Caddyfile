@@ -1,0 +1,44 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# Panel front door. TLS is issued and renewed automatically; :80 is only used for
+# the ACME challenge and then redirects to https.
+cpanel.astyrz.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "SAMEORIGIN"
+		Cross-Origin-Opener-Policy "same-origin"
+		-Server
+	}
+
+	# Everything — SPA assets and /api/* including the console websocket — is served
+	# by the Rust control plane on loopback. Nothing of it is reachable directly.
+	reverse_proxy 127.0.0.1:8090 {
+		# A VNC session is a long-lived websocket; do not cut it short.
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+
+	log {
+		output file /var/log/caddy/cpanel.access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		# never write cookie or CSRF values into the log
+		format filter {
+			wrap json
+			fields {
+				request>headers>Cookie delete
+				request>headers>X-Csrf-Token delete
+			}
+		}
+	}
+}

@@ -1,0 +1,36 @@
+const { chromium } = require('playwright')
+;(async () => {
+  const b = await chromium.launch()
+  const p = await b.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 })
+  const errs = []; p.on('pageerror', e => errs.push(e.message))
+  await p.goto('https://cpanel.astyrz.com/login', { waitUntil: 'domcontentloaded' })
+  await p.fill('input[type=email]', process.env.E2E_EMAIL)
+  await p.fill('input[type=password]', process.env.E2E_PASSWORD)
+  await p.click('button[type=submit]')
+  await p.waitForURL(u => !u.pathname.includes('login'), { timeout: 20000 })
+
+  await p.goto('https://cpanel.astyrz.com/servers', { waitUntil: 'domcontentloaded' })
+  await p.waitForTimeout(2000)
+  const cards = await p.locator('main a[href^="/servers/"]').count()
+  const owners = await p.locator('main a[href^="/servers/"] div.text-accentInk\\/90').count()
+  console.log('admin /servers cards:', cards, '| with owner label:', owners)
+  await p.screenshot({ path: 'screenshots/v2/18-admin-all-servers.png', fullPage: true })
+
+  // toggle to Unassigned, then back
+  await p.getByRole('button', { name: 'Unassigned' }).click()
+  await p.waitForTimeout(1200)
+  console.log('after Unassigned toggle:', await p.locator('main a[href^="/servers/"]').count(), 'cards')
+  await p.getByRole('button', { name: 'All customers' }).click()
+  await p.waitForTimeout(1200)
+
+  // open a customer's server through the normal page
+  await p.locator('main a[href^="/servers/"]').first().click()
+  await p.waitForTimeout(2200)
+  const hdr = await p.locator('main header').first().innerText()
+  console.log('opened server header:', hdr.replace(/\n+/g, ' | ').slice(0, 120))
+  const powerBtns = await p.locator('main header button').count()
+  console.log('power buttons available:', powerBtns)
+  await p.screenshot({ path: 'screenshots/v2/19-admin-manage-server.png', fullPage: true })
+  console.log('page errors:', errs.length)
+  await b.close()
+})().catch(e => { console.error('FAILED', e.message); process.exit(1) })

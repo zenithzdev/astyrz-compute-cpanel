@@ -1,0 +1,30 @@
+* text=auto eol=lf
+
+# Shell scripts and installer must keep LF even when checked out on Windows.
+*.sh            text eol=lf
+installer/*     text eol=lf
+
+*.rs            text diff=rust
+*.ts            text
+*.tsx           text
+*.js            text
+*.cjs           text
+*.json          text
+*.md            text
+*.sql           text
+*.toml          text
+*.yml           text
+*.yaml          text
+
+Cargo.lock      text merge=binary
+package-lock.json text merge=binary
+
+# Binary assets are not diffed.
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.webp          binary
+*.ico           binary
+*.woff          binary
+*.woff2         binary
+*.ttf           binary

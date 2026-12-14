@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------------------------
+# Secrets and production state — never commit
+# ---------------------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+backend/.env
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+panel.key
+db.pass
+admin.initial
+install.state
+internal/
+secrets/
+*.dump
+*.sql.gz
+*.sql.bz2
+pg_dump*
+*.tar.gz
+
+# ---------------------------------------------------------------------------------------------
+# Customer data (defence in depth — this repository must never contain any)
+# ---------------------------------------------------------------------------------------------
+uploads/
+media/
+videos/
+recordings/
+customer-data/
+tenants/
+storage/
+
+# ---------------------------------------------------------------------------------------------
+# Build output and caches
+# ---------------------------------------------------------------------------------------------
+backend/target/
+frontend/dist/
+frontend/node_modules/
+node_modules/
+frontend/.vite/
+frontend/.cache/
+backend/.sqlx/
+*.rlib
+*.rmeta
+*.o
+*.so
+*.wasm.tmp
+
+# ---------------------------------------------------------------------------------------------
+# Test / tooling output
+# ---------------------------------------------------------------------------------------------
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+frontend/tests/__screenshots__/
+*.log
+logs/
+*.pid
+*.seed
+*.tsbuildinfo
+
+# ---------------------------------------------------------------------------------------------
+# Editor and OS noise
+# ---------------------------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.cache/
+tmp/
+
+# Playwright metadata from design iterations
+frontend/screenshots/**/report.json

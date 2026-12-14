@@ -1,0 +1,292 @@
+/* Geist, self-hosted (variable, latin + latin-ext). Keeps font requests off third-party
+   origins, which the CSP forbids anyway. */
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('./assets/fonts/geist-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('./assets/fonts/geist-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304,
+    U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0,
+    U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url('./assets/fonts/geist-mono-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Dark is the default theme. Values are space-separated RGB so Tailwind opacity
+     modifiers (bg-ok/10) keep working through the CSS variables. */
+  color-scheme: dark;
+
+  --c-canvas: 8 8 11;
+  --c-side: 12 12 16;
+  --c-panel: 23 23 29;
+  --c-raised: 32 32 40;
+  --c-hover: 41 41 51;
+  --c-line: 46 46 56;
+  --c-line-strong: 66 66 79;
+  --c-ink: 245 245 249;
+  --c-muted: 178 179 190;
+  --c-dim: 150 152 164;
+  --c-accent: 155 123 240;
+  --c-accent-hi: 176 149 246;
+  --c-accent-ink: 199 180 252;
+  --c-accent-soft: 38 31 61;
+  --c-ok: 76 196 107;
+  --c-warn: 226 163 74;
+  --c-bad: 255 107 94;
+  --c-on-accent: 17 14 28;
+
+  --wash: rgba(155, 123, 240, 0.10);
+  --shadow-card: 0 1px 2px 0 rgba(0, 0, 0, 0.5);
+  --shadow-lift: 0 3px 10px -2px rgba(0, 0, 0, 0.55);
+  --shadow-overlay: 0 18px 48px -12px rgba(0, 0, 0, 0.7);
+  --ring-outer: rgba(9, 9, 12, 0.9);
+  --scroll-thumb: #3a3a46;
+  --scroll-thumb-hover: #4a4a58;
+  --skeleton: #232330;
+  --skeleton-sheen: rgba(255, 255, 255, 0.06);
+  --selection-bg: rgba(155, 123, 240, 0.32);
+  --selection-ink: #ffffff;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --c-canvas: 247 247 249;
+  --c-side: 252 252 253;
+  --c-panel: 255 255 255;
+  --c-raised: 244 244 246;
+  --c-hover: 238 239 242;
+  --c-line: 229 230 234;
+  --c-line-strong: 212 213 219;
+  --c-ink: 23 23 27;
+  --c-muted: 84 85 94;
+  --c-dim: 103 104 111;
+  --c-accent: 126 90 226;
+  --c-accent-hi: 107 73 209;
+  --c-accent-ink: 99 55 206;
+  --c-accent-soft: 242 237 253;
+  --c-ok: 24 122 51;
+  --c-warn: 143 80 0;
+  --c-bad: 200 42 32;
+  --c-on-accent: 255 255 255;
+
+  --wash: rgba(126, 90, 226, 0.05);
+  --shadow-card: 0 1px 2px 0 rgba(23, 23, 27, 0.05);
+  --shadow-lift: 0 3px 10px -2px rgba(23, 23, 27, 0.1);
+  --shadow-overlay: 0 16px 44px -12px rgba(23, 23, 27, 0.28);
+  --ring-outer: rgba(255, 255, 255, 1);
+  --scroll-thumb: #c9cad1;
+  --scroll-thumb-hover: #b3b4bc;
+  --skeleton: #ececf0;
+  --skeleton-sheen: rgba(23, 23, 27, 0.06);
+  --selection-bg: rgba(126, 90, 226, 0.22);
+  --selection-ink: #17171b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: rgb(var(--c-canvas));
+  /* One restrained wash, top-right: enough to keep the canvas from reading as flat grey,
+     far too quiet to be decoration. */
+  background-image: radial-gradient(900px 480px at 100% -8%, var(--wash), transparent 62%);
+  background-attachment: fixed;
+  color: rgb(var(--c-ink));
+  font-size: 14px;
+  /* ss01/cv11 make Geist's lowercase l and digits rest more evenly at small sizes. */
+  font-feature-settings: 'ss01' 1, 'cv11' 1;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--selection-ink);
+}
+
+*:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--ring-outer), 0 0 0 4px rgba(126, 90, 226, 0.55);
+  border-radius: 6px;
+}
+
+/* Numbers must never jitter when they change. */
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+/* Floating layer: dialogs, dropdowns and menus. */
+.elevated {
+  background: rgb(var(--c-panel));
+  border: 1px solid rgb(var(--c-line-strong));
+  box-shadow: var(--shadow-overlay);
+}
+
+/* Kept for legacy call sites that still use the class name. */
+.glass {
+  background: rgb(var(--c-panel));
+  border: 1px solid rgb(var(--c-line));
+  box-shadow: var(--shadow-overlay);
+}
+
+/* One quiet card surface: panel colour, hairline border, small radius, faint lift. */
+.bubble-card {
+  background: rgb(var(--c-panel));
+  border: 1px solid rgb(var(--c-line));
+  box-shadow: var(--shadow-card);
+}
+
+.bubble-card:hover {
+  border-color: rgb(var(--c-line-strong));
+}
+
+.display-title {
+  color: rgb(var(--c-ink));
+}
+
+.bubble-icon {
+  background: rgb(var(--c-raised));
+  border: 1px solid rgb(var(--c-line));
+}
+
+.btn-3d,
+.btn-primary-3d {
+  box-shadow: none;
+}
+.btn-3d:hover,
+.btn-3d:active {
+  transform: none;
+}
+
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--skeleton);
+}
+.skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, var(--skeleton-sheen), transparent);
+  animation: sweep 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes sweep {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+/* Live status: a slow halo, not a blinking attention-seeker. */
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(30, 142, 62, 0.35);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(30, 142, 62, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(30, 142, 62, 0);
+  }
+}
+.pulse-ok {
+  animation: pulse-ring 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Cards and panels arrive by sliding up a few pixels, never by zooming. */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.rise-in {
+  animation: rise-in 0.36s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.scroll-thin::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.scroll-thin::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+  background-clip: padding-box;
+}
+
+/* Dark terminal surfaces inside the light application — an intentional contrast,
+   console output must stay on a dark surface for readability. */
+.terminal-surface {
+  background: #0b0d12;
+  color: #eceef4;
+  font-family: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* The VNC canvas is pure black before a session starts, which reads as a broken
+   embed. A dot grid says "surface waiting for input" instead of "nothing here". */
+.vnc-idle {
+  background-color: #0b0d12;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.09) 1px, transparent 1px);
+  background-size: 22px 22px;
+  background-position: center;
+}
+
+/* Android safe areas: keep floating chrome (toasts) clear of gesture bars. */
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

@@ -1,0 +1,50 @@
+[Unit]
+Description=ASTYRZ Compute control plane (API + panel)
+Documentation=https://github.com/astyrz/astyrz-compute
+After=network-online.target postgresql.service
+Wants=network-online.target
+# The panel is a client of Proxmox and PostgreSQL; it never needs to start before them, but a
+# database restart must not leave the panel permanently down.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=@APP_USER@
+Group=@APP_GROUP@
+EnvironmentFile=@ENV_FILE@
+ExecStart=@BIN@
+Restart=on-failure
+RestartSec=3
+# Graceful shutdown: the binary stops accepting connections, finishes in-flight requests and
+# closes the worker pool before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+WatchdogSec=0
+RuntimeDirectory=astyrz
+StateDirectory=astyrz
+LogsDirectory=astyrz
+
+# --- hardening -------------------------------------------------------------------------
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=@DATA_DIR@ @LOG_DIR@
+ReadOnlyPaths=@CONFIG_DIR@
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[package]
+name = "astyrz-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2 = { workspace = true }
+password-hash = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+sha1 = "0.10"
+hmac = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+aes-gcm = { workspace = true }
+zeroize = { workspace = true }
+redis = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

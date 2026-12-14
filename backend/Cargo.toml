@@ -1,0 +1,95 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/astyrz-core",
+    "crates/astyrz-store",
+    "crates/astyrz-auth",
+    "crates/astyrz-proxmox",
+    "crates/astyrz-discord",
+    "crates/astyrz-api",
+    "crates/astyrz-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "proprietary"
+
+[workspace.dependencies]
+# --- async / http ---
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "process"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "limit", "timeout", "request-id", "catch-panic"] }
+http = "1"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+
+# --- serialization ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- database ---
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio-rustls",
+    "postgres",
+    "chrono",
+    "uuid",
+    "json",
+    "migrate",
+    "macros",
+] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "script"] }
+
+# --- crypto / auth ---
+argon2 = "0.5"
+password-hash = { version = "0.5", features = ["rand_core"] }
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+hex = "0.4"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+aes-gcm = "0.10"
+
+# --- external http client ---
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# --- observability / errors ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2"
+
+# --- misc ---
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+url = "2"
+# note: SQLx queries are written with the runtime API (no `query!` macros) so the
+# workspace builds without a reachable PostgreSQL instance.
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+debug = 1
+incremental = true
+
+[workspace.dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring", "std", "tls12"]
+
+[workspace.dependencies.tokio-rustls]
+version = "0.26"
+default-features = false
+features = ["ring", "tls12"]
+
+[workspace.dependencies.webpki-roots]
+version = "0.26"
