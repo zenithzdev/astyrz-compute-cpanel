@@ -20,7 +20,7 @@ Browser ──HTTPS──▶ nginx (panel host) ──▶ 127.0.0.1:8090  Rust A
 ```bash
 # as root on a fresh VPS
 apt-get update && apt-get install -y curl git
-git clone https://github.com/zenithzdev/astyrz-compute.git
+git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
 cd astyrz-compute
 sudo bash installer/requirements.sh     # read-only pre-flight check
 ```
