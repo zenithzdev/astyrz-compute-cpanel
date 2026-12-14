@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 ;(async () => {
   const b = await chromium.launch()
   const p = await b.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 })

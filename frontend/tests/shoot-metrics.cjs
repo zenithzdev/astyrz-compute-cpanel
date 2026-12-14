@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 const EMAIL = process.env.EMAIL, PASSWORD = process.env.PASSWORD
 ;(async () => {
   const b = await chromium.launch()

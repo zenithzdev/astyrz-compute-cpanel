@@ -1,6 +1,6 @@
 const { chromium } = require('playwright')
 const customer = { email: process.env.CUST_EMAIL, password: process.env.CUST_PASSWORD }
-const BASE = 'https://cpanel.astyrz.com'
+const BASE = 'http://127.0.0.1:8090'
 
 async function signIn(page, email, password) {
   await page.goto(BASE + '/login', { waitUntil: 'domcontentloaded' })

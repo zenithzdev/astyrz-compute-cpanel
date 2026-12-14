@@ -1,6 +1,6 @@
 // Walks every per-server section route in a real browser and reports load/error state.
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 const SECTIONS = ['', 'console', 'power', 'reinstall', 'credentials', 'hostname', 'networking',
   'dns', 'ssh-keys', 'firewall', 'backups', 'snapshots', 'monitoring', 'hardware', 'iso',
   'rescue', 'schedules', 'activity', 'settings']

@@ -4,7 +4,7 @@
 
 # Panel front door. TLS is issued and renewed automatically; :80 is only used for
 # the ACME challenge and then redirects to https.
-cpanel.astyrz.com {
+panel.example.com {
 	encode zstd gzip
 
 	header {

@@ -13,4 +13,4 @@ ssh "$HOST" 'set -e
     docker exec convoy-caddy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
   fi
 '
-echo "Rolled back. Legacy panel still serves https://cpanel.astyrz.com/"
+echo "Rolled back. Legacy panel still serves http://127.0.0.1:8090/"

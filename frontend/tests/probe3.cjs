@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE='https://cpanel.astyrz.com'
+const BASE='http://127.0.0.1:8090'
 ;(async()=>{
  const b=await chromium.launch(); const ctx=await b.newContext({viewport:{width:390,height:844}}); const p=await ctx.newPage()
  await p.goto(`${BASE}/login`,{waitUntil:'domcontentloaded'})

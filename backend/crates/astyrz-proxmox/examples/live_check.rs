@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node = nodes
         .first()
         .map(|n| n.node.clone())
-        .unwrap_or_else(|| "zenith".to_string());
+        .unwrap_or_else(|| "pve1".to_string());
 
     let st = c.node_status(&node).await?;
     println!(

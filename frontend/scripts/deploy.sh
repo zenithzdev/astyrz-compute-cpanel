@@ -18,4 +18,4 @@ ssh "$HOST" "set -e
   tar xzf /tmp/astyrz-next.tgz -C '$REMOTE_DIR'
   chown -R 1001:1001 '$REMOTE_DIR'
 "
-echo "Deployed to https://cpanel.astyrz.com/next/"
+echo "Deployed to http://127.0.0.1:8090/next/"

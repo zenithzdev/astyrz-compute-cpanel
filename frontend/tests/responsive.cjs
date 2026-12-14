@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 const VIEWPORTS = [
   { name: 'mobile', width: 390, height: 844 },
   { name: 'tablet', width: 834, height: 1112 },

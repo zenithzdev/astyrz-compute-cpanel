@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE = 'https://cpanel.astyrz.com'
+const BASE = 'http://127.0.0.1:8090'
 ;(async () => {
   const b = await chromium.launch()
   const ctx = await b.newContext({ ignoreHTTPSErrors: false })
@@ -9,7 +9,7 @@ const BASE = 'https://cpanel.astyrz.com'
   p.on('pageerror', e => errs.push('PAGEERROR ' + e.message))
 
   // 1. plain http must not serve the app
-  const httpResp = await ctx.request.get('http://cpanel.astyrz.com/', { maxRedirects: 0 })
+  const httpResp = await ctx.request.get('http://127.0.0.1:8090/', { maxRedirects: 0 })
   console.log('http status:', httpResp.status(), '->', httpResp.headers()['location'])
 
   // 2. certificate is trusted by the browser

@@ -2,7 +2,7 @@ const { chromium } = require('playwright')
 const fs = require('fs')
 const path = require('path')
 
-const BASE = 'https://cpanel.astyrz.com'
+const BASE = 'http://127.0.0.1:8090'
 const NEXT = `${BASE}/next/`
 const SHOTS = path.join(__dirname, '..', 'screenshots')
 

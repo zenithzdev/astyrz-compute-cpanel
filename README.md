@@ -4,10 +4,12 @@ A production-oriented, multi-tenant VPS control panel: Rust (axum + tokio + sqlx
 React/TypeScript panel, Proxmox VE as the hypervisor.
 
 ```bash
-git clone https://github.com/USERNAME/astyrz-compute.git
+git clone https://github.com/zenithzdev/astyrz-compute.git
 cd astyrz-compute
 sudo bash installer/install.sh --domain panel.example.com --email you@example.com
 ```
+
+Full step-by-step guide, including Proxmox API token and role setup: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
 The installer creates an independent installation — its own system user, PostgreSQL role and
 database, secrets, builds, systemd unit and nginx site — and never touches another ASTYRZ
@@ -88,10 +90,12 @@ panel.example.com.  A  203.0.113.10
 ### 2. Run the installer
 
 ```bash
-git clone https://github.com/USERNAME/astyrz-compute.git
+git clone https://github.com/zenithzdev/astyrz-compute.git
 cd astyrz-compute
 sudo bash installer/install.sh --domain panel.example.com --email you@example.com
 ```
+
+Full step-by-step guide, including Proxmox API token and role setup: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
 Options:
 

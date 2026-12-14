@@ -1,5 +1,5 @@
 const { chromium } = require('playwright')
-const BASE='https://cpanel.astyrz.com'
+const BASE='http://127.0.0.1:8090'
 ;(async()=>{
  const b=await chromium.launch()
  for (const w of [390, 834]) {

@@ -1,5 +1,5 @@
 import json, urllib.request, urllib.error, http.cookiejar
-BASE='https://cpanel.astyrz.com/api/v1'
+BASE='http://127.0.0.1:8090/api/v1'
 PW_A='XL9H-R7zA443OKsnTWCZp1ihQBwezKQo8PTCsNT5lVg-mQhYANnVQnABI-G6dv7mFXMd16vEnKwD2SF5IHC0Bfc'
 PW_R='ajZ9HQ7viXpDQCOS72IqeWT0PkuuHyshd6kn99c2GU8-iSRaNFhTMERQ1K8s_DFrYV_cP_AWVaIc_6FdIQGmYpY'
 

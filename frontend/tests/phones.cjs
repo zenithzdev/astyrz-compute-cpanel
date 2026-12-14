@@ -1,6 +1,6 @@
 // Every phone width we support, plus desktop: overflow, tap-target size and nav reachability.
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 const WIDTHS = [320, 360, 375, 390, 412, 430, 480, 768, 1024, 1440, 1920]
 const PATHS = ['/', '/servers', '/billing', '/support', '/account']
 

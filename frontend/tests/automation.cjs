@@ -1,6 +1,6 @@
 // Staff automation screen + customer notification bell, in a real browser.
 const { chromium } = require('playwright')
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 
 async function login(page, c) {
   await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' })

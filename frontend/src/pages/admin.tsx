@@ -458,7 +458,7 @@ function NodesTab({ onError }: { onError: (s: string | null) => void }) {
       >
         <div className="space-y-3">
           <Field label="Node name">
-            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="zenith" />
+            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="pve1" />
           </Field>
           <Field label="API URL" hint="https://host:8006">
             <Input value={form.api_url} onChange={(e) => setForm({ ...form, api_url: e.target.value })} />

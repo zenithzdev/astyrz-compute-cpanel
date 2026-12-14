@@ -1,7 +1,7 @@
 // Drives the staff IPAM screen and the customer request card in a real browser.
 const { chromium } = require('playwright')
 
-const BASE = process.env.BASE || 'https://cpanel.astyrz.com'
+const BASE = process.env.BASE || 'http://127.0.0.1:8090'
 const ADMIN = { email: process.env.EMAIL, password: process.env.PASSWORD }
 const CUST = { email: process.env.CUST_EMAIL, password: process.env.CUST_PASSWORD }
 

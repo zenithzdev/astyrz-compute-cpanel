@@ -5,7 +5,7 @@ const { chromium } = require('playwright')
     const p = await b.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 })
     const errs = []
     p.on('pageerror', e => errs.push(e.message))
-    await p.goto('https://cpanel.astyrz.com/login', { waitUntil: 'domcontentloaded' })
+    await p.goto('http://127.0.0.1:8090/login', { waitUntil: 'domcontentloaded' })
     await p.fill('input[type=email]', acct.email)
     await p.fill('input[type=password]', acct.password)
     await p.click('button[type=submit]')
@@ -14,7 +14,7 @@ const { chromium } = require('playwright')
     } catch {
       console.log('LOGIN FAILED', acct.email); await p.close(); continue
     }
-    await p.goto('https://cpanel.astyrz.com/servers', { waitUntil: 'domcontentloaded' })
+    await p.goto('http://127.0.0.1:8090/servers', { waitUntil: 'domcontentloaded' })
     await p.waitForTimeout(1800)
     const names = await p.$$eval('main a[href^="/servers/"] > div > div > div > div > div:first-child', els => els.map(e => e.textContent.trim()))
     const adminLink = await p.locator('a[href="/admin"]').count()

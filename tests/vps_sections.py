@@ -1,5 +1,5 @@
 import json, urllib.request, urllib.error, http.cookiejar, sys
-BASE='https://cpanel.astyrz.com/api/v1'
+BASE='http://127.0.0.1:8090/api/v1'
 def session(e,pw):
     jar=http.cookiejar.CookieJar(); op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     d=json.dumps({'email':e,'password':pw}).encode()

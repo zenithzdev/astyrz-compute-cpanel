@@ -4,7 +4,7 @@ New UI for the Astyrz panel. It is served additively at **`/next/`** on the exis
 uses the **existing session** and the **existing Convoy API**, and leaves the legacy React
 app and every Laravel route untouched.
 
-* **URL:** https://cpanel.astyrz.com/next/
+* **URL:** http://127.0.0.1:8090/next/
 * **Stack:** Vite + React 18 + TypeScript + React Router (hash) + Lucide. No UI framework,
   no chart library, no state library.
 * **Bundle:** ~315 KB JS (88 KB gzip), 26 KB CSS (6 KB gzip).
