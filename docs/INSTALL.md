@@ -21,7 +21,7 @@ Browser ──HTTPS──▶ nginx (panel host) ──▶ 127.0.0.1:8090  Rust A
 # as root on a fresh VPS
 apt-get update && apt-get install -y curl git
 git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
-cd astyrz-compute
+cd astyrz-compute-cpanel
 sudo bash installer/requirements.sh     # read-only pre-flight check
 ```
 
@@ -207,7 +207,7 @@ plan, and the server-side quota check runs again on every provisioning call.
 sudo bash installer/backup.sh --out /mnt/backups --keep 14
 
 # upgrade after git pull
-cd astyrz-compute && git pull && sudo bash installer/upgrade.sh
+cd astyrz-compute-cpanel && git pull && sudo bash installer/upgrade.sh
 
 # restore
 sudo bash installer/restore.sh --from /var/backups/astyrz/<timestamp>

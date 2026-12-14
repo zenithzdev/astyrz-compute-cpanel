@@ -5,7 +5,7 @@ React/TypeScript panel, Proxmox VE as the hypervisor.
 
 ```bash
 git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
-cd astyrz-compute
+cd astyrz-compute-cpanel
 sudo bash installer/install.sh --domain panel.example.com --email you@example.com
 ```
 
@@ -91,7 +91,7 @@ panel.example.com.  A  203.0.113.10
 
 ```bash
 git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
-cd astyrz-compute
+cd astyrz-compute-cpanel
 sudo bash installer/install.sh --domain panel.example.com --email you@example.com
 ```
 
@@ -170,7 +170,7 @@ Outbound: HTTPS to your Proxmox node(s), Debian/Ubuntu mirrors, crates.io and np
 ## Upgrade
 
 ```bash
-cd astyrz-compute && git pull
+cd astyrz-compute-cpanel && git pull
 sudo bash installer/upgrade.sh
 ```
 
