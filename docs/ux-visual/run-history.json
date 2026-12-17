@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-17",
+  "scope": "whole panel, dark + light, 1440x900 and 390x844",
+  "clusters_fixed": [
+    "surface-layering",
+    "kpi-and-card-hierarchy",
+    "dashboard-balance",
+    "empty-state-copy-and-cta",
+    "account-settings-balance",
+    "support-master-detail-empty",
+    "server-card-internal-separation",
+    "server-overview-cleanups",
+    "small-target-sizes"
+  ],
+  "deferred": [
+    "populating server detail sections with real guests",
+    "billing secondary panels (payment methods, renewals)",
+    "deeper contrast tuning for every muted label"
+  ],
+  "verification": [
+    "cargo-free frontend build passes",
+    "layout audits on /, /servers, /activity, /account, /support, /billing, /admin and 20 server sections",
+    "vision review of desktop + mobile + light theme",
+    "no overlap, no offscreen primary actions, no small targets left on audited routes"
+  ]
+}

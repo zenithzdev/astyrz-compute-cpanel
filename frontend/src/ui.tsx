@@ -99,11 +99,9 @@ export function Card({
   return (
     <div
       className={[
-        'bubble-card rise-in min-w-0 rounded-xl2 border border-line shadow-card',
-        padded ? 'p-5' : '',
-        interactive
-          ? 'transition-colors hover:border-line-strong'
-          : '',
+        'bubble-card min-w-0 rounded-xl2 border border-line shadow-card',
+        padded ? 'p-4 sm:p-5' : '',
+        interactive ? 'transition-colors hover:border-line-strong' : '',
         className,
       ].join(' ')}
     >
@@ -207,15 +205,15 @@ export function Badge({
   className?: string
 }) {
   const tones = {
-    neutral: 'border-line-strong/70 bg-raised/80 text-muted',
-    ok: 'border-ok/30 bg-ok/10 text-ok',
-    warn: 'border-warn/30 bg-warn/10 text-warn',
-    bad: 'border-bad/30 bg-bad/10 text-bad',
-    accent: 'border-accent/35 bg-accent-soft text-accentInk',
+    neutral: 'bg-raised text-muted',
+    ok: 'bg-ok/10 text-ok',
+    warn: 'bg-warn/10 text-warn',
+    bad: 'bg-bad/10 text-bad',
+    accent: 'bg-accent-soft text-accentInk',
   }[tone]
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-[2px] text-[10.5px] font-semibold uppercase tracking-[0.06em] ${tones} ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-[2px] text-[10.5px] font-semibold uppercase tracking-[0.06em] ${tones} ${className}`}
     >
       {dot && <span className="h-1.5 w-1.5 rounded-full bg-current opacity-80" />}
       {children}
@@ -331,38 +329,31 @@ export function Stat({
   icon?: ReactNode
 }) {
   return (
-    <Card interactive className="group flex min-h-[116px] flex-col !p-4">
-      <div className="flex items-start justify-between gap-2">
-        <span className="text-[11.5px] font-semibold uppercase tracking-[0.07em] text-muted">
-          {label}
-        </span>
-        {icon && (
-          <span className="bubble-icon grid h-8 w-8 place-items-center rounded-lg text-muted transition-colors group-hover:text-accent">
-            {icon}
-          </span>
-        )}
+    <Card padded={false} className="group flex min-h-[104px] flex-col p-4">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.08em] text-dim">
+        {icon && <span className="shrink-0 text-dim">{icon}</span>}
+        <span className="truncate">{label}</span>
       </div>
-      <div className="mt-2.5 flex flex-wrap items-baseline gap-1.5">
+      <div className="mt-2 flex flex-wrap items-baseline gap-1.5">
         <span
-          className={`tnum text-[22px] font-semibold leading-none tracking-[-0.02em] ${
+          className={`tnum text-[24px] font-semibold leading-none tracking-[-0.025em] ${
             tone === 'accent' ? 'text-accent' : 'text-ink'
           }`}
         >
           {value}
         </span>
-        {unit && <span className="text-[12.5px] font-medium text-muted">{unit}</span>}
+        {unit && <span className="text-[12px] font-medium text-muted">{unit}</span>}
       </div>
       {spark && spark.length > 1 && (
-        <div className="mt-2 -mb-1 opacity-80 transition-opacity group-hover:opacity-100">
+        <div className="mt-2 -mb-1 opacity-70 transition-opacity group-hover:opacity-100">
           <Sparkline data={spark} />
         </div>
       )}
       {sub && <div className="mt-auto pt-2 text-[12px] leading-snug text-muted">{sub}</div>}
-      {hint && <div className="mt-auto pt-1.5 text-[11.5px] leading-snug text-dim">{hint}</div>}
+      {hint && <div className="mt-auto pt-1 text-[11.5px] leading-snug text-dim">{hint}</div>}
     </Card>
   )
 }
-
 export function Meter({
   value,
   tone = 'neutral',
@@ -422,13 +413,13 @@ export function Field({
 }
 
 export const inputClass =
-  'h-[40px] w-full rounded-md border border-line-strong bg-panel px-3 text-[13.5px] text-ink ' +
-  'placeholder:text-dim transition-[border-color,box-shadow] hover:border-accent/40 ' +
+  'h-[40px] w-full rounded-md border border-line-strong bg-raised/70 px-3 text-[13.5px] text-ink ' +
+  'placeholder:text-dim transition-[border-color,background-color] hover:border-accent/40 hover:bg-panel ' +
   'focus:border-accent focus:outline-none focus:ring-2 focus:ring-[rgba(126,90,226,0.22)]'
 
 export const selectClass =
-  'h-[40px] w-full rounded-md border border-line-strong bg-panel px-2.5 text-[13.5px] text-ink ' +
-  'transition-[border-color,box-shadow] hover:border-accent/40 focus:border-accent focus:outline-none ' +
+  'h-[40px] w-full rounded-md border border-line-strong bg-raised/70 px-2.5 text-[13.5px] text-ink ' +
+  'transition-[border-color,background-color] hover:border-accent/40 hover:bg-panel focus:border-accent focus:outline-none ' +
   'focus:ring-2 focus:ring-[rgba(126,90,226,0.22)]'
 
 export function Input({
@@ -453,9 +444,9 @@ export function EmptyState({
   action?: ReactNode
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2.5 px-6 py-10 text-center">
+    <div className="flex flex-col items-center justify-center gap-2.5 px-6 py-8 text-center">
       {icon && (
-        <div className="mb-1 grid h-10 w-10 place-items-center rounded-lg border border-line bg-raised text-muted">
+        <div className="mb-1 grid h-9 w-9 place-items-center rounded-lg bg-raised text-muted">
           {icon}
         </div>
       )}

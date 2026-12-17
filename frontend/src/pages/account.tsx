@@ -110,12 +110,12 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
 
   return (
     <div className="grid items-start gap-4 lg:grid-cols-2">
+      <div className="space-y-4">
       <Card>
         <SectionTitle hint="saved on this device">Appearance</SectionTitle>
         <div className="flex items-center justify-between gap-3">
           <p className="text-[12.5px] leading-relaxed text-muted">
-            Dark is the default. Both palettes are contrast-checked; the switch is in the
-            header on every page.
+            Choose the interface theme. The header switch changes it from any page.
           </p>
           <div className="flex shrink-0 items-center gap-1 rounded-md border border-line bg-raised p-1">
             <button
@@ -141,26 +141,13 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
       </Card>
 
       <Card>
-        <SectionTitle>Profile</SectionTitle>
-        <Rows
-          items={[
-            { label: 'Email', value: me!.user.email },
-            { label: 'Role', value: me!.user.role },
-            { label: 'Email verified', value: me!.user.email_verified ? 'yes' : 'no' },
-            { label: 'Member since', value: fmt.date(me!.user.created_at) },
-            { label: 'Last sign-in', value: fmt.date(me!.user.last_login_at) },
-          ]}
-        />
-      </Card>
-
-      <Card>
         <SectionTitle>Change password</SectionTitle>
         <div className="space-y-3">
           <Field label="Current password">
-            <Input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+            <Input type="password" autoComplete="current-password" placeholder="Current password" value={current} onChange={(e) => setCurrent(e.target.value)} />
           </Field>
           <Field label="New password" hint="At least 12 characters, three character classes.">
-            <Input type="password" value={next} onChange={(e) => setNext(e.target.value)} />
+            <Input type="password" autoComplete="new-password" placeholder="New password" value={next} onChange={(e) => setNext(e.target.value)} />
           </Field>
           <Button
             variant="primary"
@@ -183,6 +170,22 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
           </Button>
           {note && <div className="text-[14.5px] text-ok">{note}</div>}
         </div>
+      </Card>
+
+      </div>
+
+      <div className="space-y-4">
+      <Card>
+        <SectionTitle>Profile</SectionTitle>
+        <Rows
+          items={[
+            { label: 'Email', value: me!.user.email },
+            { label: 'Role', value: me!.user.role },
+            { label: 'Email verified', value: me!.user.email_verified ? 'yes' : 'no' },
+            { label: 'Member since', value: fmt.date(me!.user.created_at) },
+            { label: 'Last sign-in', value: fmt.date(me!.user.last_login_at) },
+          ]}
+        />
       </Card>
 
       <Card>
@@ -303,25 +306,29 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
           </Button>
         )}
       </Card>
+      </div>
 
-      <Card>
+      <Card className="lg:col-span-2">
         <SectionTitle hint={`${sessions?.length ?? 0} active`}>Sessions</SectionTitle>
         {!sessions ? (
           <Skeleton className="h-16" />
         ) : sessions.length === 0 ? (
           <EmptyState icon={<Laptop size={18} />} title="No active sessions" />
         ) : (
-          <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1 scroll-thin">
+          <div className="max-h-[340px] divide-y divide-line overflow-y-auto pr-1 scroll-thin">
             {sessions.map((s) => (
-              <div key={s.id} className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2">
+              <div key={s.id} className="flex items-center justify-between gap-3 px-1 py-2.5">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-[14.5px] text-ink">
+                  <div className="flex items-center gap-2 text-[13.5px] text-ink">
                     <span className="font-mono">{s.ip ?? 'unknown ip'}</span>
                     {s.current && <Badge tone="ok">this device</Badge>}
                   </div>
-                  <div className="mt-0.5 truncate text-[14.5px] text-dim">
+                  <div
+                    className="mt-0.5 truncate text-[12.5px] text-dim"
+                    title={s.user_agent ?? undefined}
+                  >
                     {s.user_agent ?? 'unknown client'}
-                    <span className="text-dim/70"> · seen {fmt.ago(s.last_seen_at)}</span>
+                    <span className="text-dim"> · seen {fmt.ago(s.last_seen_at)}</span>
                   </div>
                 </div>
                 {!s.current && (

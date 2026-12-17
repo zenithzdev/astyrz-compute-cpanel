@@ -326,7 +326,7 @@ export function ServerLayout() {
       <div>
         <Link
           to="/servers"
-          className="mb-3 inline-flex items-center gap-1 text-[12px] font-medium text-muted transition-colors hover:text-ink"
+          className="mb-3 inline-flex min-h-[28px] items-center gap-1 text-[12px] font-medium text-muted transition-colors hover:text-ink"
         >
           ← Servers
         </Link>
@@ -451,14 +451,7 @@ export function ServerLayout() {
         </nav>
 
         <div className="min-w-0">
-          <SectionHeader
-            title={active.label}
-            description={active.description}
-            className="mb-4"
-            badge={
-              active.to === '' ? <StateBadge state={online ? 'running' : state} /> : undefined
-            }
-          />
+          <SectionHeader title={active.label} description={active.description} className="mb-4" />
           <FadeSlot id={location.pathname}>{section}</FadeSlot>
         </div>
       </div>

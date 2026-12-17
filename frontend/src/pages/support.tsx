@@ -208,6 +208,20 @@ export function SupportPage() {
         onChange={setFilter}
       />
 
+      {tickets && tickets.length === 0 ? (
+        <Card>
+          <EmptyState
+            icon={<LifeBuoy size={18} />}
+            title="No support tickets"
+            body="Open a ticket and replies arrive here and by email."
+            action={
+              <Button variant="primary" onClick={() => setCompose(true)}>
+                <Plus size={14} /> New ticket
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,340px)_minmax(0,1fr)]">
         <Card padded={false} className={selected ? 'hidden lg:block' : ''}>
           {!tickets ? (
@@ -330,6 +344,7 @@ export function SupportPage() {
           )}
         </Card>
       </div>
+      )}
 
       <NewTicketModal
         open={compose}

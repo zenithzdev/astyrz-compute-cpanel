@@ -143,7 +143,7 @@ export function BillingPage() {
           label="Paid to date"
           value={fmtMoney(data.summary.paid_cents, cur)}
           icon={<Receipt size={14} strokeWidth={1.75} />}
-          sub={`${invoices.filter((i) => i.status === 'paid').length} settled invoice(s)`}
+          sub={`${invoices.filter((i) => i.status === 'paid').length} settled invoice${invoices.filter((i) => i.status === 'paid').length === 1 ? '' : 's'}`}
         />
         <Stat
           label="Open requests"

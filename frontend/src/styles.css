@@ -40,20 +40,20 @@
      modifiers (bg-ok/10) keep working through the CSS variables. */
   color-scheme: dark;
 
-  --c-canvas: 8 8 11;
-  --c-side: 12 12 16;
-  --c-panel: 23 23 29;
-  --c-raised: 32 32 40;
-  --c-hover: 41 41 51;
-  --c-line: 46 46 56;
-  --c-line-strong: 66 66 79;
-  --c-ink: 245 245 249;
-  --c-muted: 178 179 190;
-  --c-dim: 150 152 164;
-  --c-accent: 155 123 240;
-  --c-accent-hi: 176 149 246;
-  --c-accent-ink: 199 180 252;
-  --c-accent-soft: 38 31 61;
+  --c-canvas: 10 11 13;
+  --c-side: 13 14 17;
+  --c-panel: 19 20 24;
+  --c-raised: 26 28 33;
+  --c-hover: 33 35 41;
+  --c-line: 35 37 44;
+  --c-line-strong: 54 57 66;
+  --c-ink: 238 240 244;
+  --c-muted: 178 182 192;
+  --c-dim: 142 147 158;
+  --c-accent: 148 130 242;
+  --c-accent-hi: 166 150 247;
+  --c-accent-ink: 194 183 250;
+  --c-accent-soft: 32 28 49;
   --c-ok: 76 196 107;
   --c-warn: 226 163 74;
   --c-bad: 255 107 94;
@@ -75,16 +75,16 @@
 :root[data-theme='light'] {
   color-scheme: light;
 
-  --c-canvas: 247 247 249;
+  --c-canvas: 249 249 250;
   --c-side: 252 252 253;
   --c-panel: 255 255 255;
-  --c-raised: 244 244 246;
+  --c-raised: 244 245 247;
   --c-hover: 238 239 242;
-  --c-line: 229 230 234;
-  --c-line-strong: 212 213 219;
-  --c-ink: 23 23 27;
-  --c-muted: 84 85 94;
-  --c-dim: 103 104 111;
+  --c-line: 230 231 235;
+  --c-line-strong: 210 212 219;
+  --c-ink: 23 24 28;
+  --c-muted: 82 86 96;
+  --c-dim: 112 117 128;
   --c-accent: 126 90 226;
   --c-accent-hi: 107 73 209;
   --c-accent-ink: 99 55 206;
@@ -116,10 +116,6 @@ body,
 body {
   margin: 0;
   background-color: rgb(var(--c-canvas));
-  /* One restrained wash, top-right: enough to keep the canvas from reading as flat grey,
-     far too quiet to be decoration. */
-  background-image: radial-gradient(900px 480px at 100% -8%, var(--wash), transparent 62%);
-  background-attachment: fixed;
   color: rgb(var(--c-ink));
   font-size: 14px;
   /* ss01/cv11 make Geist's lowercase l and digits rest more evenly at small sizes. */
@@ -159,15 +155,10 @@ body {
   box-shadow: var(--shadow-overlay);
 }
 
-/* One quiet card surface: panel colour, hairline border, small radius, faint lift. */
+/* One quiet panel surface: flat fill, hairline border, no floating-card shadow. */
 .bubble-card {
   background: rgb(var(--c-panel));
   border: 1px solid rgb(var(--c-line));
-  box-shadow: var(--shadow-card);
-}
-
-.bubble-card:hover {
-  border-color: rgb(var(--c-line-strong));
 }
 
 .display-title {

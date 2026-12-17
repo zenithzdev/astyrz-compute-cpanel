@@ -186,20 +186,32 @@ export function DashboardPage() {
   const onlineNodes = nodes.filter((n) => n.status === 'online').length
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-7">
       <PageHeader
         title={
-          data.account.display_name
-            ? `Welcome back, ${data.account.display_name.split(' ')[0]}`
-            : isAdmin
-              ? 'Infrastructure overview'
+          isAdmin
+            ? 'Fleet overview'
+            : data.account.display_name
+              ? `Welcome back, ${data.account.display_name.split(' ')[0]}`
               : 'Overview'
         }
         subtitle={
           <>
-            <span className="tnum font-medium text-ink">{counts.running}</span> of{' '}
-            <span className="tnum font-medium text-ink">{counts.total}</span>{' '}
-            {counts.total === 1 ? 'server is' : 'servers are'} running
+            {counts.total === 0 ? (
+              isAdmin ? (
+                <>
+                  <span className="tnum">{onlineNodes}/{nodes.length}</span> nodes online · no servers provisioned
+                </>
+              ) : (
+                'No servers provisioned yet'
+              )
+            ) : (
+              <>
+                <span className="tnum font-medium text-ink">{counts.running}</span> of{' '}
+                <span className="tnum font-medium text-ink">{counts.total}</span>{' '}
+                {counts.total === 1 ? 'server is' : 'servers are'} running
+              </>
+            )}
             {data.account.last_login_at && <> · last sign-in {fmt.ago(data.account.last_login_at)}</>}
           </>
         }
@@ -224,7 +236,7 @@ export function DashboardPage() {
           {data.announcements.map((a) => (
             <div
               key={a.id}
-              className={`flex items-start gap-3 rounded-lg border bg-panel px-4 py-3 shadow-card ${
+              className={`flex items-start gap-3 rounded-md border bg-panel px-4 py-3 ${
                 a.level === 'critical'
                   ? 'border-bad/30'
                   : a.level === 'warning'
@@ -244,43 +256,50 @@ export function DashboardPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Stat
           label="Total servers"
           value={counts.total}
-          icon={<ServerIcon size={14} strokeWidth={1.8} />}
-          sub={`${counts.paused} paused · ${counts.stopped} stopped`}
+          sub={counts.total === 0 ? 'Nothing provisioned' : `${counts.paused} paused · ${counts.stopped} stopped`}
         />
         <Stat
           label="Running"
           value={counts.running}
-          icon={<Play size={14} strokeWidth={1.8} />}
-          sub={`${runningPct.toFixed(0)}% of your fleet online`}
+          sub={counts.total === 0 ? undefined : `${runningPct.toFixed(0)}% of the fleet online`}
         />
         <Stat
           label="Stopped"
           value={counts.stopped}
-          icon={<CircleStop size={14} strokeWidth={1.8} />}
-          sub={counts.stopped ? 'Not consuming runtime resources' : 'Every server is running'}
+          sub={
+            counts.total === 0
+              ? undefined
+              : counts.stopped
+                ? 'Not consuming runtime resources'
+                : 'Every server is running'
+          }
         />
         <Stat
           label="Allocated vCPU"
           value={allocated.vcpus}
           unit="vCPU"
-          icon={<Cpu size={14} strokeWidth={1.8} />}
           sub={
-            data.limits?.max_cores
-              ? `of ${data.limits.max_cores} vCPU in your plan`
-              : `${counts.total} server${counts.total === 1 ? '' : 's'} in total`
+            counts.total === 0
+              ? 'Nothing allocated yet'
+              : data.limits?.max_cores
+                ? `of ${data.limits.max_cores} vCPU in your plan`
+                : `${counts.total} server${counts.total === 1 ? '' : 's'} in total`
           }
         />
       </div>
 
-      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1.5fr)_minmax(310px,0.82fr)]">
-        <section className="min-w-0 space-y-3">
-          <div className="flex flex-wrap items-end justify-between gap-2">
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <section className="min-w-0">
+          <Card padded={false} className="overflow-hidden">
+          <div className="flex flex-wrap items-end justify-between gap-2 px-4 pb-3 pt-4 sm:px-5">
             <div>
-              <h2 className="text-[17px] font-semibold tracking-[-0.015em] text-ink">Your servers</h2>
+              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">
+                {isAdmin ? 'Fleet' : 'Your servers'}
+              </h2>
               <p className="mt-0.5 text-[12.5px] text-muted">
                 Live state, allocation and access at a glance.
               </p>
@@ -293,15 +312,28 @@ export function DashboardPage() {
           </div>
 
           {vms.length === 0 ? (
-            <Card>
-              <EmptyState
-                icon={<ServerIcon size={18} />}
-                title="No servers assigned yet"
-                body="When an administrator assigns a VPS to your account it will appear here with live metrics and a console."
-              />
-            </Card>
+            <div className="flex flex-col gap-4 border-t border-line px-4 py-8 sm:flex-row sm:items-center sm:px-5">
+              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-raised text-dim">
+                <ServerIcon size={18} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-medium text-ink">
+                  {isAdmin ? 'No virtual machines on this host yet' : 'No servers assigned yet'}
+                </div>
+                <p className="mt-1 max-w-[58ch] text-[12.5px] leading-relaxed text-muted">
+                  {isAdmin
+                    ? 'Register an OS template and connect a plan, then create or import servers. Clients will see only the servers assigned to them.'
+                    : 'When an administrator assigns a VPS to your account it will appear here with live metrics and a console.'}
+                </p>
+              </div>
+              {isAdmin && (
+                <Link to="/admin" className="inline-flex shrink-0">
+                  <Button>Open administration</Button>
+                </Link>
+              )}
+            </div>
           ) : (
-            <div className="grid gap-3">
+            <div className="divide-y divide-line border-t border-line">
               {vms.map((vm, i) => (
                 <VpsCard
                   key={vm.id}
@@ -315,173 +347,225 @@ export function DashboardPage() {
               ))}
             </div>
           )}
+
+          {isAdmin && counts.total === 0 && (
+            <div className="border-t border-line px-4 pt-5 pb-5 sm:px-5">
+              <div className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-dim">
+                Getting started
+              </div>
+              <ol className="mt-4 grid gap-5 sm:grid-cols-3">
+                {[
+                  {
+                    n: '01',
+                    title: 'Register an OS template',
+                    body: 'Add a cloud-init template under OS images so new servers can be cloned.',
+                  },
+                  {
+                    n: '02',
+                    title: 'Create a plan',
+                    body: 'Set the vCPU, memory and disk limits customers can deploy within.',
+                  },
+                  {
+                    n: '03',
+                    title: 'Create or import a server',
+                    body: 'Assign it to a customer and it appears on their dashboard instantly.',
+                  },
+                ].map((step) => (
+                  <li key={step.n} className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[10.5px] text-dim">{step.n}</span>
+                      <span className="h-px flex-1 bg-line" />
+                    </div>
+                    <div className="mt-2.5 text-[13px] font-medium text-ink">{step.title}</div>
+                    <p className="mt-1 text-[12px] leading-relaxed text-muted">{step.body}</p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+          </Card>
+
+            <Card padded={false}>
+              <div className="px-4 pt-4 sm:px-5">
+                <SectionTitle hint="every action is recorded">Recent activity</SectionTitle>
+              </div>
+              {data.recent_activity.length === 0 ? (
+                <div className="flex items-start gap-2.5 px-4 pb-5 sm:px-5">
+                  <Activity size={14} className="mt-[2px] shrink-0 text-dim" />
+                  <div>
+                    <p className="max-w-[38ch] text-[12.5px] leading-relaxed text-muted">
+                      Power actions, snapshots and backups will appear here as they happen.
+                    </p>
+                    <Link
+                      to="/activity"
+                      className="mt-1 inline-flex min-h-[32px] items-center rounded px-1 -mx-1 text-[12px] font-medium text-accent hover:bg-hover/60 hover:underline"
+                    >
+                      View activity
+                    </Link>
+                  </div>
+                </div>
+              ) : (
+                <div className="divide-y divide-line">
+                  {data.recent_activity.map((op) => (
+                    <div
+                      key={op.id}
+                      className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <OpBadge state={op.state} />
+                        <span className="min-w-0 truncate font-mono text-[12px] text-ink">
+                          {op.kind}
+                        </span>
+                        {op.error_message && (
+                          <span className="min-w-0 text-[12px] leading-snug text-bad line-clamp-2">
+                            {op.error_message}
+                          </span>
+                        )}
+                      </div>
+                      <span className="tnum shrink-0 text-[11.5px] text-dim">
+                        {fmt.ago(op.created_at)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
         </section>
 
-        <div className="min-w-0 space-y-4">
-          {!isAdmin && (
-            <Card>
-              <SectionTitle hint="your servers only">Your resources</SectionTitle>
-              <div className="space-y-3">
-                <div className="grid grid-cols-3 gap-2">
-                  <MiniMetric label="vCPU" value={String(allocated.vcpus)} />
-                  <MiniMetric label="RAM" value={fmt.bytes(allocated.memory_mib * 1024 * 1024)} />
-                  <MiniMetric label="Disk" value={`${allocated.disk_gib} GiB`} />
-                </div>
-                <div className="rounded-md bg-raised p-3">
-                  <div className="flex items-center justify-between text-[12px] text-muted">
-                    <span>Servers running</span>
-                    <span className="tnum font-medium text-ink">
-                      {counts.running} / {counts.total}
-                    </span>
-                  </div>
-                  <div className="mt-2">
-                    <Meter value={runningPct} tone={runningPct >= 50 ? 'ok' : 'warn'} />
-                  </div>
-                  <p className="mt-2 text-[11.5px] leading-relaxed text-dim">
-                    Live CPU, memory and disk for each server are on its own page. Host capacity is
-                    managed by your provider.
-                  </p>
-                </div>
-              </div>
-            </Card>
-          )}
 
-          {isAdmin && (
-          <Card>
-            <SectionTitle hint={`${onlineNodes}/${nodes.length} nodes online`}>
-              Infrastructure status
-            </SectionTitle>
-            {nodes.length === 0 ? (
-              <EmptyState
-                title="No node data"
-                body="Node capacity appears once a server is assigned to your account."
-              />
-            ) : (
-              <div className="space-y-3">
-                {nodes.map((n) => {
-                  const memPct = n.mem_total_bytes ? (n.mem_used_bytes / n.mem_total_bytes) * 100 : 0
-                  return (
-                    <div key={n.id} className="rounded-md bg-raised p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                        <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-ink">
-                          <span
-                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                              n.status === 'online' ? 'bg-ok' : 'bg-bad'
-                            }`}
-                          />
-                          <span className="truncate">{n.name}</span>
-                          <span className="tnum text-[11.5px] font-normal text-dim">{n.cores} cores</span>
-                        </span>
-                        <span
-                          className={`tnum text-[11.5px] font-medium ${
-                            memPct > 90 ? 'text-bad' : memPct > 80 ? 'text-warn' : 'text-muted'
-                          }`}
-                        >
-                          {memPct.toFixed(0)}%
-                        </span>
-                      </div>
-                      <div className="mt-2">
-                        <Meter
-                          value={memPct}
-                          tone={memPct > 90 ? 'bad' : memPct > 80 ? 'warn' : 'ok'}
-                        />
-                      </div>
-                      <div className="mt-1.5 flex justify-between text-[11px] text-dim">
-                        <span>RAM</span>
-                        <span className="tnum">
-                          {fmt.bytes(n.mem_used_bytes)} / {fmt.bytes(n.mem_total_bytes)}
-                        </span>
-                      </div>
-                    </div>
-                  )
-                })}
-                <div className="grid grid-cols-3 gap-2 border-t border-line pt-3">
-                  <MiniMetric label="Host CPU" value={fmt.pct(live.cpu_fraction)} />
-                  <MiniMetric label="RAM used" value={fmt.bytes(live.mem_used_bytes)} />
-                  <MiniMetric label="Capacity" value={fmt.bytes(live.mem_total_bytes)} />
-                </div>
-              </div>
-            )}
-          </Card>
-          )}
-
-        <Card padded={false}>
-          <div className="px-5 pt-4">
-            <SectionTitle hint="every action is recorded">Recent activity</SectionTitle>
-          </div>
-          {data.recent_activity.length === 0 ? (
-            <div className="px-5 pb-5">
-              <EmptyState
-                icon={<Activity size={18} />}
-                title="No activity yet"
-                body="Power actions, snapshots and backups are recorded here as they happen."
-              />
-            </div>
-          ) : (
-            <div className="divide-y divide-line">
-              {data.recent_activity.map((op) => (
-                <div
-                  key={op.id}
-                  className="flex items-center justify-between gap-3 px-5 py-2.5 transition-colors hover:bg-raised"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <OpBadge state={op.state} />
-                    <span className="min-w-0 truncate font-mono text-[12.5px] text-ink">{op.kind}</span>
-                    {op.error_message && (
-                      <span className="min-w-0 text-[12px] leading-snug text-bad line-clamp-2">
-                        {op.error_message}
+        <aside className="min-w-0 space-y-4">
+          <div className="space-y-4">
+            {!isAdmin ? (
+              <section>
+                <SectionTitle hint="your servers only">Your resources</SectionTitle>
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-3">
+                    <MiniMetric label="vCPU" value={String(allocated.vcpus)} />
+                    <MiniMetric label="RAM" value={fmt.bytes(allocated.memory_mib * 1024 * 1024)} />
+                    <MiniMetric label="Disk" value={`${allocated.disk_gib} GiB`} />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[12px] text-muted">
+                      <span>Servers running</span>
+                      <span className="tnum font-medium text-ink">
+                        {counts.running} / {counts.total}
                       </span>
-                    )}
+                    </div>
+                    <div className="mt-2">
+                      <Meter value={runningPct} tone={runningPct >= 50 ? 'ok' : 'warn'} />
+                    </div>
+                    <p className="mt-2 text-[11.5px] leading-relaxed text-dim">
+                      Live CPU, memory and disk for each server are on its own page. Host capacity is
+                      managed by your provider.
+                    </p>
                   </div>
-                  <span className="tnum shrink-0 text-[11.5px] text-dim">{fmt.ago(op.created_at)}</span>
                 </div>
-              ))}
-            </div>
-          )}
-        </Card>
+              </section>
+            ) : (
+              <Card>
+                <SectionTitle hint={`${onlineNodes}/${nodes.length} nodes online`}>
+                  Infrastructure
+                </SectionTitle>
+                {nodes.length === 0 ? (
+                  <p className="text-[12.5px] leading-relaxed text-muted">No nodes are connected yet.</p>
+                ) : (
+                  <div className="space-y-4">
+                    {nodes.map((n) => {
+                      const memPct = n.mem_total_bytes
+                        ? (n.mem_used_bytes / n.mem_total_bytes) * 100
+                        : 0
+                      return (
+                        <div key={n.id}>
+                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                            <span className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-ink">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  n.status === 'online' ? 'bg-ok' : 'bg-bad'
+                                }`}
+                              />
+                              <span className="truncate">{n.name}</span>
+                              <span className="tnum text-[11.5px] font-normal text-dim">
+                                {n.cores} cores
+                              </span>
+                            </span>
+                            <span
+                              className={`tnum text-[11.5px] font-medium ${
+                                memPct > 90 ? 'text-bad' : memPct > 80 ? 'text-warn' : 'text-muted'
+                              }`}
+                            >
+                              {memPct.toFixed(0)}%
+                            </span>
+                          </div>
+                          <div className="mt-2">
+                            <Meter
+                              value={memPct}
+                              tone={memPct > 90 ? 'bad' : memPct > 80 ? 'warn' : 'ok'}
+                            />
+                          </div>
+                          <div className="mt-1.5 flex justify-between text-[11px] text-dim">
+                            <span>Memory</span>
+                            <span className="tnum">
+                              {fmt.bytes(n.mem_used_bytes)} / {fmt.bytes(n.mem_total_bytes)}
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                    <div className="grid grid-cols-3 gap-3 border-t border-line pt-4">
+                      <MiniMetric label="Host CPU" value={fmt.pct(live.cpu_fraction)} />
+                      <MiniMetric label="RAM used" value={fmt.bytes(live.mem_used_bytes)} />
+                      <MiniMetric label="Capacity" value={fmt.bytes(live.mem_total_bytes)} />
+                    </div>
+                  </div>
+                )}
+              </Card>
+            )}
 
-          <Card>
-            <SectionTitle
-              hint={isAdmin ? 'fleet allocation' : data.limits ? 'against plan limits' : 'no quota'}
-              right={
-                data.limits ? (
-                  <Link to="/billing" className="text-[11.5px] font-medium text-accent hover:underline">
-                    Plan
-                  </Link>
-                ) : undefined
-              }
-            >
-              Resource usage
-            </SectionTitle>
-            <div className="space-y-3">
-              <UsageRow
-                label="Servers"
-                used={usage.vms}
-                limit={isAdmin ? null : data.limits?.max_vms}
-              />
-              <UsageRow
-                label="vCPU"
-                used={usage.cores}
-                limit={isAdmin ? null : data.limits?.max_cores}
-              />
-              <UsageRow
-                label="Memory"
-                used={usage.ram_mib}
-                limit={isAdmin ? null : data.limits?.max_ram_mib}
-                fmtFn={fmt.mib}
-              />
-              <UsageRow
-                label="Disk"
-                used={usage.disk_gib}
-                limit={isAdmin ? null : data.limits?.max_disk_gib}
-                unit="GiB"
-              />
-            </div>
-            <p className="mt-3 border-t border-line pt-2.5 text-[11.5px] text-dim">
-              Live data from {counts.running} of {counts.total} servers.
-            </p>
-          </Card>
-        </div>
+            {(!isAdmin || counts.total > 0) && (
+              <Card>
+              <SectionTitle
+                hint={isAdmin ? 'fleet allocation' : data.limits ? 'against plan limits' : 'no quota'}
+                right={
+                  data.limits ? (
+                    <Link to="/billing" className="text-[11.5px] font-medium text-accent hover:underline">
+                      Plan
+                    </Link>
+                  ) : undefined
+                }
+              >
+                Resource usage
+              </SectionTitle>
+              <div className="space-y-3">
+                <UsageRow
+                  label="Servers"
+                  used={usage.vms}
+                  limit={isAdmin ? null : data.limits?.max_vms}
+                />
+                <UsageRow
+                  label="vCPU"
+                  used={usage.cores}
+                  limit={isAdmin ? null : data.limits?.max_cores}
+                />
+                <UsageRow
+                  label="Memory"
+                  used={usage.ram_mib}
+                  limit={isAdmin ? null : data.limits?.max_ram_mib}
+                  fmtFn={fmt.mib}
+                />
+                <UsageRow
+                  label="Disk"
+                  used={usage.disk_gib}
+                  limit={isAdmin ? null : data.limits?.max_disk_gib}
+                  unit="GiB"
+                />
+              </div>
+              <p className="mt-3 border-t border-line pt-3 text-[11.5px] text-dim">
+                Live data from {counts.running} of {counts.total} servers.
+              </p>
+              </Card>
+            )}
+          </div>
+        </aside>
       </div>
 
       <Modal
@@ -542,9 +626,9 @@ function VpsCard({
       initial={{ opacity: 0, y: 5 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.22, delay: Math.min(index * 0.035, 0.2) }}
-      className="bubble-card min-w-0 rounded-xl2 transition-colors hover:border-line-strong"
+      className="min-w-0 transition-colors hover:bg-raised/25"
     >
-      <div className="grid gap-4 p-4 lg:grid-cols-[minmax(200px,1fr)_115px_190px_auto] lg:items-center">
+      <div className="grid gap-4 px-1 py-4 lg:grid-cols-[minmax(200px,1fr)_115px_190px_auto] lg:items-center">
         <div className="flex min-w-0 items-start gap-3">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-line bg-raised text-muted">
             <ServerIcon size={16} strokeWidth={1.8} />
@@ -552,7 +636,7 @@ function VpsCard({
           <div className="min-w-0">
             <Link
               to={`/servers/${vm.id}`}
-              className="block truncate text-[13.5px] font-semibold text-ink hover:text-accent"
+              className="inline-flex min-h-[24px] items-center truncate text-[13.5px] font-semibold text-ink hover:text-accent"
               title={vm.name}
             >
               {vm.name}
@@ -813,11 +897,28 @@ export function ServersPage() {
         <Card>
           <EmptyState
             icon={<ServerIcon size={18} />}
-            title={isAdmin && scope === 'mine' ? 'No servers assigned to you' : 'No servers yet'}
+            title={
+              isAdmin
+                ? scope === 'mine'
+                  ? 'No servers assigned to you'
+                  : scope === 'unassigned'
+                    ? 'No unassigned servers'
+                    : 'No servers on this node yet'
+                : 'No servers assigned yet'
+            }
             body={
               isAdmin
-                ? 'Switch to “All customers” to see and operate the whole fleet.'
-                : 'Once an administrator assigns a VM to your account it appears here with live metrics and a console.'
+                ? scope === 'all'
+                  ? 'Create or import servers from Administration once an OS template is registered.'
+                  : 'There are no servers in this view. Switch the filter to find other machines.'
+                : 'Once an administrator assigns a VPS to your account it appears here with live metrics and a console.'
+            }
+            action={
+              isAdmin ? (
+                <Link to="/admin" className="inline-flex">
+                  <Button>Open administration</Button>
+                </Link>
+              ) : undefined
             }
           />
         </Card>
@@ -889,7 +990,7 @@ function ServerCard({
           <StateBadge state={state} />
         </div>
 
-        <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 border-t border-line pt-3 text-[11.5px] lg:mt-0 lg:border-0 lg:pt-0">
+        <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 border-t border-line pt-3 text-[11.5px]">
           <div className="min-w-0">
             <dt className="text-dim">IP address</dt>
             <dd
@@ -920,7 +1021,7 @@ function ServerCard({
           )}
         </dl>
 
-        <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line pt-2.5 lg:mt-0 lg:border-0 lg:pt-0">
+        <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line pt-3">
           <Resource icon={<Cpu size={11} />} value={`${vm.vcpus}`} label="vCPU" />
           <Resource icon={<MemoryStick size={11} />} value={fmt.mib(vm.memory_mib)} label="RAM" />
           <Resource icon={<HardDrive size={11} />} value={`${vm.disk_gib} GiB`} label="Disk" />
