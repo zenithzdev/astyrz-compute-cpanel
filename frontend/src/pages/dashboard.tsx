@@ -990,6 +990,12 @@ function ServerCard({
           <StateBadge state={state} />
         </div>
 
+        <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line pt-3">
+          <Resource icon={<Cpu size={11} />} value={`${vm.vcpus}`} label="vCPU" />
+          <Resource icon={<MemoryStick size={11} />} value={fmt.mib(vm.memory_mib)} label="RAM" />
+          <Resource icon={<HardDrive size={11} />} value={`${vm.disk_gib} GiB`} label="Disk" />
+        </div>
+
         <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 border-t border-line pt-3 text-[11.5px]">
           <div className="min-w-0">
             <dt className="text-dim">IP address</dt>
@@ -1020,12 +1026,6 @@ function ServerCard({
             </div>
           )}
         </dl>
-
-        <div className="mt-3 grid grid-cols-3 gap-2 border-t border-line pt-3">
-          <Resource icon={<Cpu size={11} />} value={`${vm.vcpus}`} label="vCPU" />
-          <Resource icon={<MemoryStick size={11} />} value={fmt.mib(vm.memory_mib)} label="RAM" />
-          <Resource icon={<HardDrive size={11} />} value={`${vm.disk_gib} GiB`} label="Disk" />
-        </div>
       </Link>
 
       <div className="flex items-center gap-1.5 border-t border-line px-3 py-2">
