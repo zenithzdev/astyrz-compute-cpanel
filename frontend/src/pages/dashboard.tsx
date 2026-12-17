@@ -3,14 +3,12 @@ import {
   Activity,
   ArrowRight,
   CircleStop,
-  Clock,
   Cpu,
   HardDrive,
   MemoryStick,
   Play,
   RotateCcw,
   Server as ServerIcon,
-  Square,
   Terminal,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -26,7 +24,6 @@ import {
   EmptyState,
   ErrorNote,
   Meter,
-  Modal,
   PageHeader,
   SectionTitle,
   Skeleton,
@@ -74,7 +71,6 @@ export function DashboardPage() {
   const [vms, setVms] = useState<Vm[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
-  const [confirm, setConfirm] = useState<{ vm: Vm; action: 'shutdown' | 'reboot' } | null>(null)
   const [version, setVersion] = useState(0)
   const extras = useVmExtras(vms, 8, version)
 
@@ -109,7 +105,6 @@ export function DashboardPage() {
 
   async function power(vm: Vm, action: 'start' | 'shutdown' | 'reboot') {
     setBusy(`${vm.id}:${action}`)
-    setConfirm(null) // close first, report through the toast and the badge
     try {
       await api.post(`/vms/${vm.id}/power`, { action, confirm: true })
       toast(
@@ -294,8 +289,7 @@ export function DashboardPage() {
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
         <section className="min-w-0">
-          <Card padded={false} className="overflow-hidden">
-          <div className="flex flex-wrap items-end justify-between gap-2 px-4 pb-3 pt-4 sm:px-5">
+          <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">
                 {isAdmin ? 'Fleet' : 'Your servers'}
@@ -305,85 +299,85 @@ export function DashboardPage() {
               </p>
             </div>
             {counts.total > vms.length && (
-              <Link to="/servers" className="text-[12.5px] font-medium text-accent hover:underline">
+              <Link
+                to="/servers"
+                className="inline-flex min-h-[28px] items-center text-[12.5px] font-medium text-accent hover:underline"
+              >
                 View all {counts.total}
               </Link>
             )}
           </div>
 
           {vms.length === 0 ? (
-            <div className="flex flex-col gap-4 border-t border-line px-4 py-8 sm:flex-row sm:items-center sm:px-5">
-              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-raised text-dim">
-                <ServerIcon size={18} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-[14px] font-medium text-ink">
-                  {isAdmin ? 'No virtual machines on this host yet' : 'No servers assigned yet'}
-                </div>
-                <p className="mt-1 max-w-[58ch] text-[12.5px] leading-relaxed text-muted">
-                  {isAdmin
-                    ? 'Register an OS template and connect a plan, then create or import servers. Clients will see only the servers assigned to them.'
-                    : 'When an administrator assigns a VPS to your account it will appear here with live metrics and a console.'}
-                </p>
-              </div>
-              {isAdmin && (
-                <Link to="/admin" className="inline-flex shrink-0">
-                  <Button>Open administration</Button>
-                </Link>
+            <>
+              <Card>
+                <EmptyState
+                  icon={<ServerIcon size={18} />}
+                  title={isAdmin ? 'No virtual machines on this host yet' : 'No servers assigned yet'}
+                  body={
+                    isAdmin
+                      ? 'Register an OS template and connect a plan, then create or import servers. Clients will see only the servers assigned to them.'
+                      : 'When an administrator assigns a VPS to your account it will appear here with live metrics and a console.'
+                  }
+                  action={
+                    isAdmin ? (
+                      <Link to="/admin" className="inline-flex">
+                        <Button>Open administration</Button>
+                      </Link>
+                    ) : undefined
+                  }
+                />
+              </Card>
+              {isAdmin && counts.total === 0 && (
+                <Card>
+                  <div className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-dim">
+                    Getting started
+                  </div>
+                  <ol className="mt-4 grid gap-5 sm:grid-cols-3">
+                    {[
+                      {
+                        n: '01',
+                        title: 'Register an OS template',
+                        body: 'Add a cloud-init template under OS images so new servers can be cloned.',
+                      },
+                      {
+                        n: '02',
+                        title: 'Create a plan',
+                        body: 'Set the vCPU, memory and disk limits customers can deploy within.',
+                      },
+                      {
+                        n: '03',
+                        title: 'Create or import a server',
+                        body: 'Assign it to a customer and it appears on their dashboard instantly.',
+                      },
+                    ].map((step) => (
+                      <li key={step.n} className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[10.5px] text-dim">{step.n}</span>
+                          <span className="h-px flex-1 bg-line" />
+                        </div>
+                        <div className="mt-2.5 text-[13px] font-medium text-ink">{step.title}</div>
+                        <p className="mt-1 text-[12px] leading-relaxed text-muted">{step.body}</p>
+                      </li>
+                    ))}
+                  </ol>
+                </Card>
               )}
-            </div>
+            </>
           ) : (
-            <div className="divide-y divide-line border-t border-line">
+            <div className="grid gap-3 md:grid-cols-2">
               {vms.map((vm, i) => (
-                <VpsCard
+                <ServerCard
                   key={vm.id}
                   vm={vm}
                   index={i}
                   extra={extras[vm.id]}
                   busy={busy}
                   onPower={power}
-                  onConfirm={(action) => setConfirm({ vm, action })}
                 />
               ))}
             </div>
           )}
-
-          {isAdmin && counts.total === 0 && (
-            <div className="border-t border-line px-4 pt-5 pb-5 sm:px-5">
-              <div className="text-[10.5px] font-semibold uppercase tracking-[0.12em] text-dim">
-                Getting started
-              </div>
-              <ol className="mt-4 grid gap-5 sm:grid-cols-3">
-                {[
-                  {
-                    n: '01',
-                    title: 'Register an OS template',
-                    body: 'Add a cloud-init template under OS images so new servers can be cloned.',
-                  },
-                  {
-                    n: '02',
-                    title: 'Create a plan',
-                    body: 'Set the vCPU, memory and disk limits customers can deploy within.',
-                  },
-                  {
-                    n: '03',
-                    title: 'Create or import a server',
-                    body: 'Assign it to a customer and it appears on their dashboard instantly.',
-                  },
-                ].map((step) => (
-                  <li key={step.n} className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[10.5px] text-dim">{step.n}</span>
-                      <span className="h-px flex-1 bg-line" />
-                    </div>
-                    <div className="mt-2.5 text-[13px] font-medium text-ink">{step.title}</div>
-                    <p className="mt-1 text-[12px] leading-relaxed text-muted">{step.body}</p>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          )}
-          </Card>
 
             <Card padded={false}>
               <div className="px-4 pt-4 sm:px-5">
@@ -568,158 +562,11 @@ export function DashboardPage() {
         </aside>
       </div>
 
-      <Modal
-        open={confirm !== null}
-        onClose={() => setConfirm(null)}
-        title={confirm?.action === 'reboot' ? 'Reboot server' : 'Shut down server'}
-      >
-        <div className="space-y-4">
-          <p className="text-[13px] leading-relaxed text-muted">
-            {confirm?.action === 'reboot'
-              ? 'The guest will restart through ACPI. Running services are interrupted until it boots again.'
-              : 'The guest will be asked to shut down cleanly through ACPI. Anything not saved may be lost if the guest does not respond.'}
-          </p>
-          <div className="flex items-center gap-2 rounded-md border border-line bg-raised px-3 py-2">
-            <ServerIcon size={14} className="text-muted" />
-            <span className="text-[13px] font-medium text-ink">{confirm?.vm.name}</span>
-            <span className="ml-auto font-mono text-[11.5px] text-dim">#{confirm?.vm.vmid}</span>
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button onClick={() => setConfirm(null)}>Cancel</Button>
-            <Button
-              variant="primary"
-              loading={busy === `${confirm?.vm.id}:${confirm?.action}`}
-              onClick={() => confirm && void power(confirm.vm, confirm.action)}
-            >
-              {confirm?.action === 'reboot' ? 'Reboot' : 'Shut down'}
-            </Button>
-          </div>
-        </div>
-      </Modal>
     </div>
   )
 }
 
 // ---------------------------------------------------------------- VPS card
-
-function VpsCard({
-  vm,
-  index,
-  extra,
-  busy,
-  onPower,
-  onConfirm,
-}: {
-  vm: Vm
-  index: number
-  extra?: { ip: string | null; uptimeSecs: number | null; liveState: string | null }
-  busy: string | null
-  onPower: (vm: Vm, action: 'start' | 'shutdown' | 'reboot') => void
-  onConfirm: (action: 'shutdown' | 'reboot') => void
-}) {
-  const state = extra?.liveState ?? vm.state
-  const running = state === 'running'
-  const isBusy = (action: string) => busy === `${vm.id}:${action}`
-
-  return (
-    <motion.article
-      initial={{ opacity: 0, y: 5 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, delay: Math.min(index * 0.035, 0.2) }}
-      className="min-w-0 transition-colors hover:bg-raised/25"
-    >
-      <div className="grid gap-4 px-1 py-4 lg:grid-cols-[minmax(200px,1fr)_115px_190px_auto] lg:items-center">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-line bg-raised text-muted">
-            <ServerIcon size={16} strokeWidth={1.8} />
-          </span>
-          <div className="min-w-0">
-            <Link
-              to={`/servers/${vm.id}`}
-              className="inline-flex min-h-[24px] items-center truncate text-[13.5px] font-semibold text-ink hover:text-accent"
-              title={vm.name}
-            >
-              {vm.name}
-            </Link>
-            <div className="mt-0.5 truncate font-mono text-[11px] text-dim">
-              #{vm.vmid} · {osLabel(vm.ostemplate)}
-            </div>
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted">
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'bg-ok' : 'bg-dim'}`}
-              />
-              <span className={running ? 'text-ok' : 'text-muted'}>
-                {state.charAt(0).toUpperCase() + state.slice(1)}
-              </span>
-              <span className="truncate text-dim">· {vm.node ?? '—'}</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="min-w-0 border-t border-line pt-3 lg:border-0 lg:border-l lg:pt-0 lg:pl-5">
-          <div className="whitespace-nowrap text-[10.5px] uppercase tracking-[0.05em] text-dim">IP address</div>
-          <div
-            className={`mt-0.5 truncate text-[12px] ${extra?.ip ? 'font-mono text-ink' : 'text-muted'}`}
-            title={extra?.ip ?? 'No public IP'}
-          >
-            {extra?.ip ?? (extra ? 'No public IP' : 'Loading…')}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-3 gap-3 border-t border-line pt-3 lg:border-0 lg:pt-0">
-          <Resource icon={<Cpu size={11} />} value={`${vm.vcpus}`} label="vCPU" />
-          <Resource icon={<MemoryStick size={11} />} value={fmt.mib(vm.memory_mib)} label="RAM" />
-          <Resource icon={<HardDrive size={11} />} value={`${vm.disk_gib} GiB`} label="Disk" />
-        </div>
-
-        <div className="flex items-center gap-1 border-t border-line pt-3 lg:justify-end lg:border-0 lg:pt-0">
-          {running ? (
-            <>
-              <Button
-                size="icon"
-                variant="ghost"
-                loading={isBusy('shutdown')}
-                onClick={() => onConfirm('shutdown')}
-                title="Shut down"
-              >
-                <CircleStop size={14} />
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                loading={isBusy('reboot')}
-                onClick={() => onConfirm('reboot')}
-                title="Restart"
-              >
-                <RotateCcw size={14} />
-              </Button>
-            </>
-          ) : (
-            <Button
-              size="icon"
-              variant="ghost"
-              loading={isBusy('start')}
-              onClick={() => onPower(vm, 'start')}
-              title="Start"
-            >
-              <Play size={14} />
-            </Button>
-          )}
-          <Link to={`/servers/${vm.id}/console`}>
-            <Button size="icon" variant="ghost" title="Console">
-              <Terminal size={14} />
-            </Button>
-          </Link>
-          <Link to={`/servers/${vm.id}`}>
-            <Button size="icon" variant="ghost" title="Open server">
-              <ArrowRight size={14} />
-            </Button>
-          </Link>
-        </div>
-      </div>
-    </motion.article>
-  )
-}
 
 function Resource({ icon, value, label }: { icon: React.ReactNode; value: string; label: string }) {
   return (
@@ -1049,11 +896,18 @@ function ServerCard({
             <Play size={12} /> Start
           </Button>
         )}
-        <Link to={`/servers/${vm.id}`}>
-          <Button size="sm" variant="ghost">
-            Open <ArrowRight size={12} />
-          </Button>
-        </Link>
+        <div className="flex items-center gap-1">
+          <Link to={`/servers/${vm.id}/console`}>
+            <Button size="sm" variant="ghost">
+              <Terminal size={12} /> Console
+            </Button>
+          </Link>
+          <Link to={`/servers/${vm.id}`}>
+            <Button size="sm" variant="ghost">
+              Open <ArrowRight size={12} />
+            </Button>
+          </Link>
+        </div>
       </div>
     </motion.article>
   )
