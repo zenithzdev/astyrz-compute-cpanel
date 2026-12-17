@@ -1000,9 +1000,10 @@ function ServerCard({
           <div className="min-w-0">
             <dt className="text-dim">IP address</dt>
             <dd
-              className={`truncate text-[12px] ${extra?.ip ? 'font-mono text-ink' : 'text-muted'}`}
+              className={`truncate text-[12px] ${extra?.ip ? 'font-mono text-ink' : 'text-dim'}`}
+              title={extra?.ip ?? (extra ? 'No public IP assigned' : 'Loading IP…')}
             >
-              {extra?.ip ?? (extra ? 'No public IP' : 'Loading…')}
+              {extra?.ip ?? (extra ? '—' : '…')}
             </dd>
           </div>
           <div className="min-w-0">
@@ -1028,11 +1029,11 @@ function ServerCard({
         </dl>
       </Link>
 
-      <div className="flex items-center gap-1.5 border-t border-line px-3 py-2">
+      <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2">
         {running ? (
           <Button
             size="sm"
-            variant="ghost"
+            variant="danger"
             loading={busy === `${vm.id}:shutdown`}
             onClick={() => onPower(vm, 'shutdown')}
           >
@@ -1041,16 +1042,13 @@ function ServerCard({
         ) : (
           <Button
             size="sm"
-            variant="ghost"
+            variant="primary"
             loading={busy === `${vm.id}:start`}
             onClick={() => onPower(vm, 'start')}
           >
             <Play size={12} /> Start
           </Button>
         )}
-        <span className="ml-auto flex items-center gap-1 text-[11px] text-dim">
-          <Clock size={11} /> {fmt.ago(vm.last_status_at ?? vm.created_at)}
-        </span>
         <Link to={`/servers/${vm.id}`}>
           <Button size="sm" variant="ghost">
             Open <ArrowRight size={12} />

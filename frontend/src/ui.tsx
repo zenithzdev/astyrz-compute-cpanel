@@ -205,7 +205,7 @@ export function Badge({
   className?: string
 }) {
   const tones = {
-    neutral: 'bg-raised text-muted',
+    neutral: 'bg-raised text-ink/90',
     ok: 'bg-ok/10 text-ok',
     warn: 'bg-warn/10 text-warn',
     bad: 'bg-bad/10 text-bad',
@@ -213,7 +213,7 @@ export function Badge({
   }[tone]
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-[2px] text-[10.5px] font-semibold uppercase tracking-[0.06em] ${tones} ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded border border-line px-1.5 py-[2px] text-[10.5px] font-semibold uppercase tracking-[0.06em] ${tones} ${className}`}
     >
       {dot && <span className="h-1.5 w-1.5 rounded-full bg-current opacity-80" />}
       {children}
