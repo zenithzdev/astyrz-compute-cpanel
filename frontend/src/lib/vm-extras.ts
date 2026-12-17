@@ -55,7 +55,7 @@ function isPrivateV6(addr: string): boolean {
  * endpoint. Cards need both to be useful, so they are loaded once per visible VM and
  * never fabricated when the request fails.
  */
-export function useVmExtras(vms: Vm[] | null, limit = 24) {
+export function useVmExtras(vms: Vm[] | null, limit = 24, refreshKey: number | string = 0) {
   const [extras, setExtras] = useState<Record<string, VmExtra>>({})
   const ids = (vms ?? [])
     .slice(0, limit)
@@ -94,7 +94,7 @@ export function useVmExtras(vms: Vm[] | null, limit = 24) {
     return () => {
       alive = false
     }
-  }, [ids])
+  }, [ids, refreshKey])
 
   return extras
 }

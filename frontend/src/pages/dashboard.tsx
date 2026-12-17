@@ -76,7 +76,7 @@ export function DashboardPage() {
   const [busy, setBusy] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<{ vm: Vm; action: 'shutdown' | 'reboot' } | null>(null)
   const [version, setVersion] = useState(0)
-  const extras = useVmExtras(vms, 8)
+  const extras = useVmExtras(vms, 8, version)
 
   useEffect(() => {
     let alive = true
@@ -803,7 +803,7 @@ export function ServersPage() {
   // An operator starts on the whole fleet: "mine" is normally empty for them.
   const [scope, setScope] = useState<'all' | 'mine' | 'unassigned'>(isAdmin ? 'all' : 'mine')
   const [version, setVersion] = useState(0)
-  const extras = useVmExtras(data?.vms ?? null, 24)
+  const extras = useVmExtras(data?.vms ?? null, 24, version)
 
   useEffect(() => {
     let alive = true
