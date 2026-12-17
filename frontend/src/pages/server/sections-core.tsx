@@ -191,8 +191,8 @@ export function OverviewSection() {
         />
         <Stat
           label="Uptime"
-          value={online ? uptime(detail.live?.uptime_secs ?? 0) : 'Stopped'}
-          sub={online ? 'since last boot' : 'no uptime data'}
+          value={online ? uptime(detail.live?.uptime_secs ?? 0) : '—'}
+          sub={online ? 'since last boot' : 'not running'}
           icon={<Timer size={14} strokeWidth={1.8} />}
         />
       </div>

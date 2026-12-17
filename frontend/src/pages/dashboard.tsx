@@ -728,7 +728,7 @@ function Resource({ icon, value, label }: { icon: React.ReactNode; value: string
         {icon}
         <span className="text-[10.5px] uppercase tracking-[0.05em]">{label}</span>
       </div>
-      <div className="tnum mt-0.5 truncate text-[12px] font-medium text-ink">{value}</div>
+      <div className="tnum mt-0.5 truncate pl-[15px] text-[12px] font-medium text-ink">{value}</div>
     </div>
   )
 }
@@ -1010,7 +1010,7 @@ function ServerCard({
           <div className="min-w-0">
             <dt className="text-dim">Uptime</dt>
             <dd className="tnum truncate text-ink">
-              {running ? uptimeLabel(extra?.uptimeSecs ?? null) : 'Stopped'}
+              {running ? uptimeLabel(extra?.uptimeSecs ?? null) : '—'}
             </dd>
           </div>
           {vm.owner_email && (
