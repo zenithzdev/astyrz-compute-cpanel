@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use astyrz_auth::SecretBox;
 use astyrz_discord::DiscordRuntime;
-use astyrz_proxmox::PveClient;
+use astyrz_proxmox::{Hypervisor, NodeStatusDetail, PveClient};
 use astyrz_store::{Db, Node};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -33,6 +33,7 @@ pub struct AppState {
     /// `None` when no Discord credentials are configured; Discord routes answer 503.
     pub discord: Option<Arc<DiscordRuntime>>,
     providers: Arc<RwLock<HashMap<Uuid, CachedProvider>>>,
+    pub uptimes: Arc<RwLock<Uptimes>>,
     /// Console sessions that were minted but have not been attached to a WebSocket yet.
     /// The node-side ticket, port and VNC password live here and never enter the browser's
     /// URL (where they would end up in access logs); the client only holds our own HMAC
@@ -40,17 +41,24 @@ pub struct AppState {
     pub pending_consoles: Arc<Mutex<HashMap<String, PendingConsole>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PendingConsole {
     pub expires_at: i64,
     pub vm_id: Uuid,
     pub path: String,
-    pub password: Option<String>,
 }
+
+type Uptimes = HashMap<(Uuid, i32), (Instant, u64)>;
 
 struct CachedProvider {
     stamp: chrono::DateTime<chrono::Utc>,
     client: Arc<PveClient>,
+    status: Arc<Mutex<Option<StatusSample>>>,
+}
+
+struct StatusSample {
+    at: Instant,
+    value: Option<NodeStatusDetail>,
 }
 
 impl AppState {
@@ -72,6 +80,7 @@ impl AppState {
             console_key,
             discord,
             providers: Arc::new(RwLock::new(HashMap::new())),
+            uptimes: Arc::new(RwLock::new(HashMap::new())),
             pending_consoles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -120,14 +129,71 @@ impl AppState {
         let client = Arc::new(client);
 
         let mut cache = self.providers.write().await;
+        if let Some(p) = cache.get(&node.id) {
+            if p.stamp == node.updated_at {
+                return Ok(p.client.clone());
+            }
+            if p.stamp > node.updated_at {
+                return Err(ApiError::conflict("Node settings changed."));
+            }
+        }
         cache.insert(
             node.id,
             CachedProvider {
                 stamp: node.updated_at,
                 client: client.clone(),
+                status: Arc::new(Mutex::new(None)),
             },
         );
         Ok(client)
+    }
+
+    /// Collapse simultaneous overview, worker and socket reads into one request
+    /// per node. The cache is discarded with the provider on credential rotation.
+    pub async fn node_status(&self, node: &Node) -> ApiResult<NodeStatusDetail> {
+        let client = self.provider_for(node).await?;
+        let slot = self
+            .providers
+            .read()
+            .await
+            .get(&node.id)
+            .filter(|entry| Arc::ptr_eq(&entry.client, &client))
+            .map(|entry| entry.status.clone())
+            .ok_or_else(|| ApiError::conflict("Node settings changed."))?;
+        let timed_out = || {
+            ApiError::new(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "NODE_TIMEOUT",
+                "Node status unavailable.",
+            )
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut current = tokio::time::timeout_at(deadline, slot.lock())
+            .await
+            .map_err(|_| timed_out())?;
+        if let Some(sample) = current.as_ref() {
+            // Briefly cache failed probes too, so a disconnected node never causes
+            // every waiter to start a fresh four-second request.
+            let ttl = if sample.value.is_some() { 10 } else { 3 };
+            if sample.at.elapsed().as_secs() < ttl {
+                return sample.value.clone().ok_or_else(|| {
+                    ApiError::new(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "NODE_UNAVAILABLE",
+                        "Node status unavailable.",
+                    )
+                });
+            }
+        }
+        let result = match tokio::time::timeout_at(deadline, client.node_status(&node.name)).await {
+            Ok(response) => response.map_err(ApiError::from),
+            Err(_) => Err(timed_out()),
+        };
+        *current = Some(StatusSample {
+            at: Instant::now(),
+            value: result.as_ref().ok().cloned(),
+        });
+        result
     }
 
     /// Used by the admin page after credential rotation.

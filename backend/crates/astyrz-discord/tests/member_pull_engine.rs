@@ -43,8 +43,8 @@ impl DiscordApi for FakeDiscord {
     async fn refresh_token(&self, _refresh_token: &str) -> Result<TokenSet, DiscordError> {
         *self.refreshed.lock().unwrap() += 1;
         Ok(TokenSet {
-            access_token: "refreshed-access".into(),
-            refresh_token: Some("rotated-refresh".into()),
+            access_token: "ACCESS_TOKEN_FIXTURE".into(),
+            refresh_token: Some("REFRESH_TOKEN_FIXTURE".into()),
             expires_in: 604_800,
             scope: "identify guilds.join".into(),
             token_type: "Bearer".into(),
@@ -121,11 +121,10 @@ impl DiscordApi for FakeDiscord {
 
 async fn setup() -> Option<Db> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    assert!(
-        url.contains("test"),
-        "refusing to truncate a non-test database"
-    );
     let db = Db::connect(&url, 4).await.expect("connect");
+    db.assert_test_database()
+        .await
+        .expect("test database guard");
     db.migrate().await.expect("migrate");
     sqlx::query(
         "truncate discord_audit_logs, discord_recovery_jobs, discord_guild_consents,
@@ -219,7 +218,7 @@ async fn engine_joins_retries_and_reports() {
     let now = Utc::now();
     let (_, _a1) = account(
         pool,
-        "eng1@example.test",
+        "demo1@example.com",
         "100000000000000001",
         &secrets,
         guild,
@@ -229,7 +228,7 @@ async fn engine_joins_retries_and_reports() {
     .await;
     let (_, _a2) = account(
         pool,
-        "eng2@example.test",
+        "demo2@example.com",
         "100000000000000002",
         &secrets,
         guild,
@@ -239,7 +238,7 @@ async fn engine_joins_retries_and_reports() {
     .await;
     let (_, _a3) = account(
         pool,
-        "eng3@example.test",
+        "demo3@example.com",
         "100000000000000003",
         &secrets,
         guild,
@@ -249,7 +248,7 @@ async fn engine_joins_retries_and_reports() {
     .await;
     let (_, _a4) = account(
         pool,
-        "eng4@example.test",
+        "demo4@example.com",
         "100000000000000004",
         &secrets,
         guild,
@@ -259,7 +258,7 @@ async fn engine_joins_retries_and_reports() {
     .await;
     let (_, _a5) = account(
         pool,
-        "eng5@example.test",
+        "demo5@example.com",
         "100000000000000005",
         &secrets,
         guild,
@@ -270,7 +269,7 @@ async fn engine_joins_retries_and_reports() {
     // Expired authorization: refresh window has passed.
     let (_, a6) = account(
         pool,
-        "eng6@example.test",
+        "demo6@example.com",
         "100000000000000006",
         &secrets,
         guild,
@@ -281,7 +280,7 @@ async fn engine_joins_retries_and_reports() {
     // Access token expired, refresh still valid: the engine must refresh transparently.
     let (_, _a7) = account(
         pool,
-        "eng7@example.test",
+        "demo7@example.com",
         "100000000000000007",
         &secrets,
         guild,

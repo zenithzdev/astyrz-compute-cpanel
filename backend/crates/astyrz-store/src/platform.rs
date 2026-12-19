@@ -29,7 +29,10 @@ pub async fn find_plan(pool: &PgPool, id: Uuid) -> Result<Option<Plan>, StoreErr
     .await?)
 }
 
-pub async fn plan_for_user(pool: &PgPool, user_id: Uuid) -> Result<Option<Plan>, StoreError> {
+pub async fn plan_for_user<'a>(
+    pool: impl sqlx::PgExecutor<'a>,
+    user_id: Uuid,
+) -> Result<Option<Plan>, StoreError> {
     Ok(sqlx::query_as::<_, Plan>(
         "select p.id, p.slug, p.name, p.cpu_cores, p.ram_mib, p.disk_gib, p.bandwidth_mbps,
                 p.ipv4_count, p.ipv6_count, p.max_vms, p.snapshot_limit, p.backup_limit,

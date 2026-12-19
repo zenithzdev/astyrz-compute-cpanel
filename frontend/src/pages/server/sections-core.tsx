@@ -65,7 +65,7 @@ function ChartFallback() {
 export function OverviewSection() {
   const { detail, reload } = useServer()
   const [points, setPoints] = useState<RrdPoint[]>([])
-  const [ops, setOps] = useState<Operation[]>([])
+  const ops = detail.recent_operations.slice(0, 6)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<'shutdown' | 'reboot' | null>(null)
@@ -75,23 +75,17 @@ export function OverviewSection() {
       .get<{ points: RrdPoint[] }>(`/vms/${detail.vm.id}/metrics?timeframe=hour`)
       .then((r) => setPoints(r.points))
       .catch((e) => setError(e instanceof Error ? e.message : 'Metrics unavailable'))
-    api
-      .get<{ operations: Operation[] }>(`/vms/${detail.vm.id}/operations`)
-      .then((r) => setOps(r.operations.slice(0, 6)))
-      .catch(() => setOps([]))
   }, [detail.vm.id])
 
   async function power(action: string) {
     setBusy(action)
     setError(null)
     // Close the dialog immediately: the request is queued server-side and the state badge
-    // updates from the 4 s poll. A failure still surfaces as an inline error note.
+    // updates from the status poll. A failure still surfaces as an inline error note.
     setConfirm(null)
     try {
       await api.post(`/vms/${detail.vm.id}/power`, { action, confirm: true })
       toast(`${action === 'start' ? 'Starting' : action} queued`, 'ok')
-      // Do not block the dialog on a full detail refetch (it also asks the guest agent):
-      // the 4 s poll in the layout publishes the hypervisor's real state as it changes.
       void reload()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Power action failed')
@@ -153,7 +147,6 @@ export function OverviewSection() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5 text-[12px] text-muted">
-          <StateBadge state={online ? 'running' : state} />
           <span className="inline-flex items-center gap-1">
             <Cpu size={12} /> {detail.allocation.vcpus} vCPU
           </span>
@@ -192,7 +185,7 @@ export function OverviewSection() {
         />
         <Stat
           label="Uptime"
-          value={detail.live?.uptime_secs ? uptime(detail.live.uptime_secs) : '—'}
+          value={online ? uptime(detail.live?.uptime_secs ?? 0) : '—'}
           sub={online ? 'since last boot' : 'not running'}
           icon={<Timer size={14} strokeWidth={1.8} />}
         />
@@ -202,6 +195,12 @@ export function OverviewSection() {
         <SectionTitle hint="Proxmox RRD, 1 hour">CPU and memory</SectionTitle>
         {points.length === 0 ? (
           <Skeleton className="h-[150px] w-full" />
+        ) : points.every((p) => !p.cpu && !p.mem) ? (
+          <EmptyState
+            icon={<Timer size={18} />}
+            title="No usage recorded in this window"
+            body="CPU and memory samples appear once the server has been running and the node has collected data."
+          />
         ) : (
           <div className="h-[150px] w-full">
             <Suspense fallback={<ChartFallback />}>
@@ -217,21 +216,24 @@ export function OverviewSection() {
           <Rows
             items={[
               { label: 'Name', value: detail.vm.name },
-              { label: 'OS hostname', value: detail.vm.hostname ?? '—', mono: true },
+              ...(detail.vm.hostname ? [{ label: 'OS hostname', value: detail.vm.hostname, mono: true }] : []),
               { label: 'VMID', value: String(detail.vm.vmid), mono: true },
-              { label: 'Node', value: detail.vm.node ?? '—' },
-              { label: 'Template', value: detail.vm.ostemplate ?? '—', mono: true },
-              {
-                label: 'IPv4',
-                value: v4.length ? v4.map((n) => `${n.address}/${n.prefix_len}`).join(', ') : '—',
-                mono: true,
-              },
-              { label: 'IPv6', value: v6.length ? v6.map((n) => n.address).join(', ') : '—', mono: true },
-              {
-                label: 'Expires',
-                value: detail.expires_at ? new Date(detail.expires_at).toLocaleDateString() : '—',
-              },
-              { label: 'Plan', value: detail.plan_name ?? '—' },
+              ...(detail.vm.node ? [{ label: 'Node', value: detail.vm.node }] : []),
+              ...(detail.vm.ostemplate ? [{ label: 'Template', value: detail.vm.ostemplate, mono: true }] : []),
+              ...(v4.length
+                ? [{
+                    label: 'IPv4',
+                    value: v4.map((n) => `${n.address}/${n.prefix_len}`).join(', '),
+                    mono: true,
+                  }]
+                : []),
+              ...(v6.length
+                ? [{ label: 'IPv6', value: v6.map((n) => n.address).join(', '), mono: true }]
+                : []),
+              ...(detail.expires_at
+                ? [{ label: 'Expires', value: new Date(detail.expires_at).toLocaleDateString() }]
+                : []),
+              ...(detail.plan_name ? [{ label: 'Plan', value: detail.plan_name }] : []),
               { label: 'Created', value: new Date(detail.vm.created_at).toLocaleDateString() },
             ]}
           />
@@ -243,7 +245,7 @@ export function OverviewSection() {
             right={
               <Link
                 to={`/servers/${detail.vm.id}/activity`}
-                className="text-[11.5px] font-medium text-accent hover:underline"
+                className="inline-flex min-h-[24px] items-center rounded px-1 -mx-1 text-[11.5px] font-medium text-accent hover:bg-hover/60 hover:underline"
               >
                 All activity
               </Link>

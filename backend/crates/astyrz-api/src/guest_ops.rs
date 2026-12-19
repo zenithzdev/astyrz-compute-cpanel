@@ -40,28 +40,23 @@ pub async fn change_root_password(
     vmid: u32,
     password: &str,
 ) -> Result<GuestOutcome, String> {
+    if password.chars().any(char::is_control) || password.len() > 1024 {
+        return Err("Use a single-line password without control characters.".into());
+    }
     reachable(pve, node, vmid).await?;
 
     // Preferred path: the agent's own credential endpoint (the password never appears in a
     // command line or process table).
     let direct = pve.agent_set_password(node, vmid, "root", password).await;
 
-    if let Err(e) = direct {
-        // Older agents lack that endpoint; fall back to chpasswd with the value piped over stdin.
-        let script = format!(
-            "printf '%s' {} | base64 -d | chpasswd",
-            b64(&format!("root:{password}"))
-        );
+    if direct.is_err() {
+        // Send through guest-exec stdin. Even encoded credentials must stay out of argv.
         let out = pve
-            .agent_shell(node, vmid, &script, LONG)
+            .agent_chpasswd(node, vmid, password, LONG)
             .await
             .map_err(|err| format!("guest agent error: {err}"))?;
         if out.exit_code != 0 {
-            return Err(format!(
-                "the guest rejected the password change (exit {}): {} / first error: {e}",
-                out.exit_code,
-                out.err_data.trim()
-            ));
+            return Err("The guest rejected the password change.".into());
         }
     }
 
@@ -81,13 +76,13 @@ pub async fn change_root_password(
         || hash_prefix.starts_with('!')
         || hash_prefix.starts_with('*')
     {
-        return Err(format!(
-            "the password was written but the root account still has no usable hash ({hash_prefix:?})"
-        ));
+        return Err(
+            "The password was written but the root account still has no usable hash.".into(),
+        );
     }
     Ok(GuestOutcome {
         applied: true,
-        detail: format!("root password updated and verified (hash {hash_prefix}…)"),
+        detail: "Root password updated; the account has a usable password hash.".into(),
     })
 }
 
@@ -214,9 +209,17 @@ pub async fn apply_ssh_keys(
             out.err_data.trim()
         ));
     }
+    let installed = out
+        .out_data
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "guest did not return a valid authorized-key count".to_string())?;
+    if installed != keys.len() {
+        return Err("guest did not confirm the expected authorized-key count".into());
+    }
     Ok(GuestOutcome {
         applied: true,
-        detail: format!("{} key line(s) installed", out.out_data.trim()),
+        detail: format!("{installed} key line(s) installed"),
     })
 }
 
@@ -268,7 +271,6 @@ mod tests {
         assert_eq!(String::from_utf8(d).unwrap(), "root:pw");
     }
 }
-
 
 /// Applies the allowlist inside a guest and keeps it across reboots.
 ///
@@ -453,7 +455,9 @@ pub fn misaligned_memory(cfg: &serde_json::Value) -> Option<(u32, u32)> {
         return None;
     }
     let mem = match cfg.get("memory") {
-        Some(v) => v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))? as u32,
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))? as u32,
         None => 0,
     };
     if mem % 512 == 0 {
@@ -485,7 +489,9 @@ mod numa_tests {
             "the hypervisor rejected the request: 500 NUMA needs to be enabled for memory hotplug"
         ));
         // Case-insensitive, since PVE wording has changed between minor versions.
-        assert!(is_numa_hotplug_error("numa needs to be enabled for memory hotplug"));
+        assert!(is_numa_hotplug_error(
+            "numa needs to be enabled for memory hotplug"
+        ));
     }
 
     #[test]
@@ -536,7 +542,9 @@ mod numa_tests {
 
     #[test]
     fn ignores_unrelated_start_failures() {
-        assert!(!is_numa_hotplug_error("the hypervisor rejected the request: 500 no bootable device"));
+        assert!(!is_numa_hotplug_error(
+            "the hypervisor rejected the request: 500 no bootable device"
+        ));
         assert!(!is_numa_hotplug_error("NUMA node 1 has no memory"));
         assert!(!is_numa_hotplug_error(""));
     }

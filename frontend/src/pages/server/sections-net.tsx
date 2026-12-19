@@ -223,8 +223,7 @@ export function FirewallSection() {
   const [deletingRule, setDeletingRule] = useState<Rule | null>(null)
   const [form, setForm] = useState({ direction: 'in', action: 'ACCEPT', proto: 'tcp', source: '', dport: '', comment: '' })
 
-  // IP allowlist: entries are pushed into the guest (nftables) and into fail2ban's ignore list,
-  // so a mistyped password can never lock the customer out of SSH again.
+  // This list applies to this guest only.
   const [allow, setAllow] = useState<Array<{ id: string; cidr: string; note: string | null }>>([])
   const [allowIp, setAllowIp] = useState('')
   const [allowNote, setAllowNote] = useState('')
@@ -253,25 +252,26 @@ export function FirewallSection() {
         cidr: allowIp.trim(),
         note: allowNote.trim() || null,
       })
-      toast('IP whitelisted on this server', 'ok')
+      toast('Guest allowlist updated', 'ok')
       setAllowIp('')
       setAllowNote('')
-      await loadAllow()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not whitelist that IP')
+      setError(e instanceof Error ? e.message : 'Could not update the guest allowlist')
     } finally {
+      await loadAllow()
       setAllowBusy(false)
     }
   }
 
   async function removeAllow(entryId: string) {
     setAllowBusy(true)
+    setError(null)
     try {
       await api.del(`/vms/${detail.vm.id}/allowlist/${entryId}`)
-      await loadAllow()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not remove that entry')
     } finally {
+      await loadAllow()
       setAllowBusy(false)
     }
   }
@@ -487,22 +487,23 @@ export function FirewallSection() {
         }
       />
       <Card>
-        <SectionTitle hint="fail2ban and firewall bypass">Whitelisted IPs</SectionTitle>
+        <SectionTitle hint="This guest only">IP allowlist</SectionTitle>
         <p className="text-[12.5px] leading-relaxed text-muted">
-          IPs listed here are allowed straight through on this server: they are pushed into the
-          guest's own firewall and added to fail2ban's ignore list, so a wrong password or a dropped
-          connection never locks you out of SSH or the panel.
+          The guest agent sends this list to the server’s firewall and to fail2ban when installed.
+          Network and hosting policies still apply.
         </p>
 
         <div className="mt-3 flex flex-col gap-2 sm:flex-row">
           <Input
             value={allowIp}
+            aria-label="IP address or CIDR"
             onChange={(e) => setAllowIp(e.target.value)}
             placeholder="203.0.113.7 or 203.0.113.0/24"
             className="font-mono"
           />
           <Input
             value={allowNote}
+            aria-label="Allowlist label"
             onChange={(e) => setAllowNote(e.target.value)}
             placeholder="label (optional)"
           />
@@ -512,12 +513,12 @@ export function FirewallSection() {
             disabled={!allowIp.trim()}
             onClick={() => void addAllow()}
           >
-            Whitelist
+            Add IP
           </Button>
         </div>
 
         {allow.length === 0 ? (
-          <p className="mt-3 text-[12px] text-dim">No whitelisted IPs yet.</p>
+          <p className="mt-3 text-[12px] text-dim">No IPs on the allowlist yet.</p>
         ) : (
           <div className="mt-3 divide-y divide-line rounded-md border border-line">
             {allow.map((e) => (
@@ -526,7 +527,7 @@ export function FirewallSection() {
                   <span className="block truncate font-mono text-[12.5px] text-ink">{e.cidr}</span>
                   {e.note && <span className="block truncate text-[11px] text-dim">{e.note}</span>}
                 </span>
-                <Button size="sm" variant="ghost" onClick={() => void removeAllow(e.id)}>
+                <Button size="sm" variant="ghost" disabled={allowBusy} onClick={() => void removeAllow(e.id)}>
                   Remove
                 </Button>
               </div>
@@ -923,6 +924,8 @@ const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 
 export function SchedulesSection() {
   const { detail } = useServer()
   const [rows, setRows] = useState<Schedule[] | null>(null)
+  const [execution, setExecution] = useState({power: false, backup: false})
+  const canRun = (kind: string) => kind === 'backup' ? execution.backup : execution.power
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
@@ -931,8 +934,9 @@ export function SchedulesSection() {
 
   const load = useCallback(async () => {
     try {
-      const r = await api.get<{ schedules: Schedule[] }>(`/vms/${detail.vm.id}/schedules`)
+      const r = await api.get<{ schedules: Schedule[]; execution?: typeof execution }>(`/vms/${detail.vm.id}/schedules`)
       setRows(r.schedules)
+      setExecution(r.execution ?? {power: false, backup: false})
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load schedules')
     }
@@ -952,7 +956,7 @@ export function SchedulesSection() {
         weekday: form.weekday === '' ? null : Number(form.weekday),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       })
-      toast('Schedule created', 'ok')
+      toast(canRun(form.kind) ? 'Schedule created' : 'Schedule saved. Automatic execution is off.', 'ok')
       setAdding(false)
       await load()
     } catch (e) {
@@ -991,11 +995,17 @@ export function SchedulesSection() {
       {error && <ErrorNote>{error}</ErrorNote>}
       <Card>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SectionTitle hint="executed by the automation engine">Schedules</SectionTitle>
+          <SectionTitle hint="times use the selected time zone">Schedules</SectionTitle>
           <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
             <Plus size={13} /> New schedule
           </Button>
         </div>
+        {rows && (!execution.power || !execution.backup) && (
+          <p className="my-3 text-sm text-muted" role="status">
+            Automatic {execution.power ? 'backups are' : execution.backup ? 'power actions are' : 'execution is'} off on this deployment.
+            {' '}You can still save schedules for later.
+          </p>
+        )}
         {!rows ? (
           <Skeleton className="h-16 w-full" />
         ) : rows.length === 0 ? (
@@ -1004,7 +1014,7 @@ export function SchedulesSection() {
           <div className="divide-y divide-line">
             {rows.map((s) => (
               <div key={s.id} className="flex flex-wrap items-center gap-2 py-2.5">
-                <Badge tone={s.enabled ? 'ok' : 'neutral'}>{s.enabled ? 'on' : 'paused'}</Badge>
+                <Badge tone={s.enabled && canRun(s.kind) ? 'ok' : 'neutral'}>{!s.enabled ? 'paused' : canRun(s.kind) ? 'on' : 'saved'}</Badge>
                 <span className="text-[12.5px] text-ink">{s.kind}</span>
                 <span className="font-mono text-[11.5px] text-muted">
                   {s.weekday !== null ? `${DAYS[s.weekday]} ` : 'daily '}
@@ -1053,7 +1063,7 @@ export function SchedulesSection() {
           </Field>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Time" hint="HH:MM, local to you">
-              <Input value={form.time_of_day} onChange={(e) => setForm({ ...form, time_of_day: e.target.value })} className="font-mono" />
+              <Input type="time" required value={form.time_of_day} onChange={(e) => setForm({ ...form, time_of_day: e.target.value })} className="font-mono" />
             </Field>
             <Field label="Day" hint="empty = every day">
               <select

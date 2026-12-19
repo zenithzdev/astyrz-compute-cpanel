@@ -227,8 +227,8 @@ mod tests {
     fn tokens_are_sealed_and_round_trip() {
         let now = Utc::now();
         let tokens = TokenSet {
-            access_token: "access-secret".into(),
-            refresh_token: Some("refresh-secret".into()),
+            access_token: "ACCESS_TOKEN_FIXTURE".into(),
+            refresh_token: Some("REFRESH_TOKEN_FIXTURE".into()),
             expires_in: 3600,
             scope: "identify guilds.join".into(),
             token_type: "Bearer".into(),
@@ -240,14 +240,14 @@ mod tests {
                 .open_string(&sealed.access_token_enc)
                 .unwrap()
                 .as_str(),
-            "access-secret"
+            "ACCESS_TOKEN_FIXTURE"
         );
         assert_eq!(
             secrets()
                 .open_string(sealed.refresh_token_enc.as_deref().unwrap())
                 .unwrap()
                 .as_str(),
-            "refresh-secret"
+            "REFRESH_TOKEN_FIXTURE"
         );
         assert!(sealed.access_expires_at > now);
     }

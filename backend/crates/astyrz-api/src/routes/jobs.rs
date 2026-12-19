@@ -92,19 +92,59 @@ pub async fn retry_job(
             "That job already succeeded.",
         ));
     }
+    if !matches!(job.status.as_str(), "failed" | "cancelled") {
+        return Err(ApiError::conflict("Wait for the current job to finish."));
+    }
+    match job.kind.as_str() {
+        "vm.scheduled_power" => auth.require(Permission::VmPower)?,
+        "backup.scheduled" => auth.require(Permission::VmBackup)?,
+        "provision.cleanup" => {
+            return Err(ApiError::conflict(
+                "Review deployment cleanup against the current address inventory.",
+            ))
+        }
+        "vm.auto_suspend" | "vm.auto_unsuspend" => auth.require(Permission::CustomerAdmin)?,
+        _ => {}
+    }
+    if matches!(job.kind.as_str(), "vm.scheduled_power" | "backup.scheduled") {
+        // Copying the job ID into a new task would also mint a new provider
+        // idempotency key. Never replay a submitted or ambiguous mutation.
+        if job.payload.get("schedule_id").is_some()
+            || job.payload.get("customer_id").is_none()
+            || job.payload.get("node_id").is_none()
+            || sqlx::query_scalar::<_, bool>(
+                "select exists(select from operations where idempotency_key=any($1))",
+            )
+            .bind(vec![
+                format!("scheduled-power:{id}"),
+                format!("scheduled-backup:{id}"),
+            ])
+            .fetch_one(state.db.pool())
+            .await?
+        {
+            return Err(ApiError::conflict(
+                "Review the node task and create a new schedule if needed.",
+            ));
+        }
+    }
+    let mut payload = job.payload.clone();
+    if job.kind == "vm.scheduled_power" {
+        payload["due_at"] = json!(Utc::now());
+    }
     let new_id = store::enqueue(
         state.db.pool(),
         store::NewJob {
             kind: &job.kind,
-            payload: job.payload.clone(),
-            idempotency_key: None,
+            payload,
+            idempotency_key: Some(format!("retry:{id}")),
             run_at: None,
             max_attempts: Some(job.max_attempts),
             priority: Some(50),
             created_by: Some(auth.id()),
         },
     )
-    .await?;
+    .await?
+    .ok_or_else(|| ApiError::conflict("This job has already been requeued."))?;
     Ok(Json(json!({ "job_id": new_id })))
 }
 
@@ -142,6 +182,7 @@ pub async fn schedule_power(
     Json(body): Json<PowerBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     auth.require(Permission::NodeWrite)?;
+    auth.require(Permission::VmPower)?;
     let action = body.action.trim().to_ascii_lowercase();
     if !["start", "shutdown", "reboot"].contains(&action.as_str()) {
         return Err(ApiError::validation_one(
@@ -162,7 +203,7 @@ pub async fn schedule_power(
         state.db.pool(),
         store::NewJob {
             kind: "vm.scheduled_power",
-            payload: json!({ "vm_id": vm.id, "action": action }),
+            payload: json!({ "vm_id": vm.id, "action": action, "customer_id":vm.customer_id, "node_id":vm.node_id, "due_at":body.run_at }),
             idempotency_key: Some(format!(
                 "power:{}:{}:{}",
                 vm.id,
@@ -175,7 +216,7 @@ pub async fn schedule_power(
             created_by: Some(auth.id()),
         },
     )
-    .await?;
+    .await?.ok_or_else(||ApiError::conflict("This power action is already scheduled."))?;
     Ok((StatusCode::CREATED, Json(json!({ "job_id": id }))))
 }
 
@@ -196,7 +237,7 @@ pub async fn mark_read(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    auth.require(Permission::AccountRead)?;
+    auth.require(Permission::AccountWrite)?;
     let ok = store::mark_read(state.db.pool(), auth.id(), id).await?;
     Ok(Json(json!({ "ok": ok })))
 }

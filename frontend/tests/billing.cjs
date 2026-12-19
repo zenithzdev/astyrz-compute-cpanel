@@ -1,5 +1,8 @@
 const { chromium } = require('playwright')
 const BASE='http://127.0.0.1:8090'
+const CUSTOMER_EMAIL = process.env.E2E_CUSTOMER_EMAIL
+const CUSTOMER_PASSWORD = process.env.E2E_CUSTOMER_PASSWORD
+if (!CUSTOMER_EMAIL || !CUSTOMER_PASSWORD) throw new Error('E2E_CUSTOMER_EMAIL and E2E_CUSTOMER_PASSWORD are required')
 async function login(p,e,pw){
   await p.goto(BASE+'/login',{waitUntil:'domcontentloaded'})
   await p.fill('input[type=email]',e); await p.fill('input[type=password]',pw)
@@ -9,7 +12,7 @@ async function login(p,e,pw){
   const b=await chromium.launch()
   const c=await b.newPage({viewport:{width:1440,height:900},deviceScaleFactor:2})
   const errs=[]; c.on('pageerror',e=>errs.push(e.message))
-  await login(c,'gurmeharbajwa37@gmail.com','uSI3_qAEWRH4CovmONxbRQQufZ1QWShe7iP9sZ-H2Ho-yScuIJZ9w846NZkcdwcRypN9r2YgNYN8ggPbQt8-VR4')
+  await login(c,CUSTOMER_EMAIL,CUSTOMER_PASSWORD)
   await c.goto(BASE+'/billing',{waitUntil:'domcontentloaded'}); await c.waitForTimeout(1800)
   const t=await c.locator('main').innerText()
   console.log('billing page: invoices listed =', /AST-2026-/.test(t), '| outstanding shown =', /outstanding/i.test(t))

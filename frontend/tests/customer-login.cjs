@@ -19,7 +19,7 @@ const { chromium } = require('playwright')
     const names = await p.$$eval('main a[href^="/servers/"] > div > div > div > div > div:first-child', els => els.map(e => e.textContent.trim()))
     const adminLink = await p.locator('a[href="/admin"]').count()
     console.log(`${acct.email} -> signed in, sees ${names.length} server(s), admin nav present: ${adminLink > 0}, page errors: ${errs.length}`)
-    if (acct.email.startsWith('rivernode')) await p.screenshot({ path: 'screenshots/v2/11-customer-rivernode.png', fullPage: true })
+    if (acct.email.startsWith('customer-a')) await p.screenshot({ path: 'screenshots/v2/11-customer-a.png', fullPage: true })
     await p.close()
   }
   await b.close()

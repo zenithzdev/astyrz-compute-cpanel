@@ -17,8 +17,14 @@ pub enum StoreError {
     #[error("conflict: {0}")]
     Conflict(String),
 
-    #[error("quota exceeded: {0}")]
-    Quota(String),
+    #[error("a matching request is pending")]
+    RequestExists,
+
+    #[error("address pool exhausted")]
+    PoolExhausted,
+
+    #[error("plan quota exceeded: {0:?}")]
+    Quota(astyrz_core::quota::QuotaViolation),
 
     #[error("{0} is already in progress")]
     Busy(String),

@@ -42,14 +42,22 @@ dark/light theme, mobile layout from 320 px.
 ## Install (one command)
 
 ```bash
-apt-get update && apt-get install -y git
-git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
-cd astyrz-compute-cpanel
-sudo bash installer/install.sh --domain panel.example.com --email you@example.com
+curl -fsSL https://raw.githubusercontent.com/zenithzdev/astyrz-compute-cpanel/main/install.sh \
+  | sudo bash -s -- --domain panel.example.com --email you@example.com
+```
+
+The bootstrap downloads the selected GitHub revision into `/opt/astyrz-source` and runs the
+auditable installer from that checkout. To install a branch or tag explicitly:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zenithzdev/astyrz-compute-cpanel/main/install.sh \
+  | sudo bash -s -- --ref release/cpanel-public-update \
+    --domain panel.example.com --email you@example.com
 ```
 
 The installer creates everything itself: system user, PostgreSQL database, secrets, builds,
-systemd service, nginx site and your admin account. It never touches an existing installation.
+systemd service, nginx site and your admin account. It never touches an existing installation
+unless that installation was created by this installer.
 
 When it finishes, open `https://panel.example.com` and sign in. If the password was generated:
 

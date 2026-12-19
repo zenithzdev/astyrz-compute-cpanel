@@ -19,6 +19,7 @@ import {
   toast,
 } from '../../ui'
 import { useServer } from './ServerLayout'
+import { usePoll } from '../../lib/poll'
 
 // ---------------------------------------------------------------- power
 
@@ -94,16 +95,7 @@ export function PowerSection() {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirming, setConfirming] = useState<(typeof ACTIONS)[number] | null>(null)
-  const [ops, setOps] = useState<Operation[]>([])
-
-  const loadOps = useCallback(() => {
-    api
-      .get<{ operations: Operation[] }>(`/vms/${detail.vm.id}/operations`)
-      .then((r) => setOps(r.operations.slice(0, 8)))
-      .catch(() => setOps([]))
-  }, [detail.vm.id])
-
-  useEffect(loadOps, [loadOps])
+  const ops = detail.recent_operations.slice(0, 8)
 
   const state = detail.live?.state ?? detail.vm.state
 
@@ -117,7 +109,6 @@ export function PowerSection() {
       await api.post(`/vms/${detail.vm.id}/power`, { action, confirm: true })
       toast(`${action} queued`, 'ok')
       void reload()
-      setTimeout(loadOps, 1500)
     } catch (e) {
       setError(e instanceof Error ? e.message : `${action} failed`)
     } finally {
@@ -262,11 +253,13 @@ export function ReinstallSection() {
 
   useEffect(() => {
     api
-      .get<{ templates: OsTemplate[] }>('/templates')
+      .get<{ templates: OsTemplate[]; reinstall_enabled?: boolean }>('/templates')
       .then((r) => {
         const rows = (r.templates ?? []).filter((t) => t.is_active)
         setTemplates(rows)
-        if (rows.some((t) => t.pve_vmid != null)) {
+        if (r.reinstall_enabled === false) {
+          setAvailability({ state: 'unavailable', reason: 'Reinstalls are disabled by your provider.' })
+        } else if (rows.some((t) => t.pve_vmid != null)) {
           setAvailability({ state: 'available', reason: null })
         } else {
           setAvailability({
@@ -311,8 +304,34 @@ export function ReinstallSection() {
     6: 'Starting the server',
   }
 
+  usePoll(async signal => {
+    if (!job) return
+    try {
+      const { operation } = await api.get<{ operation: Operation }>(`/operations/${job.id}`, signal)
+      if (signal.aborted) return
+      const stepNo = Number((operation.payload as { step?: number } | undefined)?.step ?? 0)
+      const done = ['succeeded', 'failed', 'cancelled'].includes(operation.state)
+      const ok = operation.state === 'succeeded'
+      setProgress({ state: operation.state, error: operation.error_message ?? null })
+      setJob({
+        ...job,
+        state: ok ? 'ok' : done ? 'error' : 'running',
+        percent: ok ? 100 : STEP_PCT[stepNo] ?? job.percent,
+        detail: ok ? 'Reinstall completed.' : operation.error_message ?? STEP_LABEL[stepNo] ?? 'Working on the node',
+      })
+      if (done) await reload()
+    } catch {
+      if (!signal.aborted) setJob({ ...job, detail: 'Status unavailable. Retrying…' })
+    }
+  }, 3000, job?.state === 'running')
+  useEffect(() => {
+    if (!job || job.state === 'running') return
+    const timer = window.setTimeout(() => setJob(null), 6000)
+    return () => clearTimeout(timer)
+  }, [job])
+
   async function submit() {
-    if (!chosen) return
+    if (!chosen || job?.state === 'running' || busy || availability.state !== 'available') return
     setBusy(true)
     setError(null)
     try {
@@ -338,46 +357,6 @@ export function ReinstallSection() {
           percent: 3,
           detail: 'Queued on the node',
         })
-        let tries = 0
-        const timer = window.setInterval(async () => {
-          tries += 1
-          try {
-            const op = await api.get<{ operation: Operation }>(`/operations/${opId}`)
-            setProgress({ state: op.operation.state, error: op.operation.error_message ?? null })
-
-            const stepRaw = (op.operation.payload as { step?: number } | undefined)?.step ?? 0
-            const stepNo = Number.isFinite(Number(stepRaw)) ? Number(stepRaw) : 0
-            const done = ['succeeded', 'failed', 'cancelled'].includes(op.operation.state)
-            setJob((prev) =>
-              prev && prev.id === opId
-                ? {
-                    ...prev,
-                    state:
-                      op.operation.state === 'succeeded'
-                        ? 'ok'
-                        : done
-                          ? 'error'
-                          : 'running',
-                    percent: op.operation.state === 'succeeded' ? 100 : (STEP_PCT[stepNo] ?? prev.percent),
-                    detail:
-                      op.operation.state === 'succeeded'
-                        ? 'Server is back online with the new system.'
-                        : (op.operation.error_message ??
-                          (STEP_LABEL[stepNo] ?? 'Working on the node')),
-                  }
-                : prev,
-            )
-
-            if (done || tries > 240) {
-              window.clearInterval(timer)
-              await reload()
-              // Leave the confirmation on screen long enough to read, then get out of the way.
-              window.setTimeout(() => setJob((p) => (p && p.id === opId ? null : p)), 6000)
-            }
-          } catch {
-            if (tries > 10) window.clearInterval(timer)
-          }
-        }, 3000)
       }
     } catch (e) {
       setResult({
@@ -531,7 +510,7 @@ export function ReinstallSection() {
               label: 'Root credential',
               value:
                 chosen?.os_type === 'windows'
-                  ? 'Windows images keep the credentials they were built with; they are shown after the reinstall.'
+                  ? 'Windows images use the credentials supplied with the image. Confirm access with support before reinstalling.'
                   : 'A fresh password is generated for you and shown on the Access credentials page.',
             },
             {

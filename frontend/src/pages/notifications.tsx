@@ -1,6 +1,8 @@
 import { Bell, Check } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../lib/api'
+import { usePoll } from '../lib/poll'
+import { toast } from '../ui'
 
 type Note = {
   id: string
@@ -18,18 +20,17 @@ export function NotificationBell() {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
 
-  const load = useCallback(() => {
-    api
-      .get<{ notifications: Note[] }>('/notifications')
-      .then((r) => setNotes(r.notifications))
-      .catch(() => setNotes([]))
-  }, [])
-
-  useEffect(() => {
-    load()
-    const t = setInterval(load, 60000)
-    return () => clearInterval(t)
-  }, [load])
+  const [unavailable, setUnavailable] = useState(false)
+  usePoll(async signal => {
+    try {
+      const r = await api.get<{ notifications: Note[] }>('/notifications', signal)
+      if (signal.aborted) return
+      setNotes(r.notifications)
+      setUnavailable(false)
+    } catch {
+      if (!signal.aborted) setUnavailable(true)
+    }
+  }, 60000, true, 'notifications')
 
   useEffect(() => {
     function onDoc(e: MouseEvent) {
@@ -44,16 +45,19 @@ export function NotificationBell() {
       await api.post(`/notifications/${id}/read`)
       setNotes((n) => n.map((x) => (x.id === id ? { ...x, read_at: new Date().toISOString() } : x)))
     } catch {
-      /* a failed mark-read must not block reading the item */
+      toast('Could not mark notification as read.', 'bad')
     }
   }
 
   const unread = notes.filter((n) => !n.read_at).length
 
   return (
-    <div className="relative" ref={box}>
+    <div className="relative" ref={box} onKeyDown={e => {
+      if (e.key === 'Escape') { setOpen(false); box.current?.querySelector('button')?.focus() }
+    }}>
       <button
         onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
         className="relative grid h-10 w-10 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
         aria-label={unread > 0 ? `${unread} unread notifications` : 'Notifications'}
       >
@@ -65,7 +69,8 @@ export function NotificationBell() {
         )}
       </button>
       {open && (
-        <div className="elevated absolute right-0 top-[44px] z-50 w-[320px] overflow-hidden rounded-lg">
+        <div className="elevated fixed inset-x-3 top-[56px] z-50 overflow-hidden rounded-lg sm:absolute sm:left-auto sm:right-0 sm:top-[44px] sm:w-[320px]">
+          {unavailable && <p role="status" className="p-3 text-sm text-warn">Notifications are temporarily unavailable.</p>}
           <div className="flex items-center justify-between border-b border-line px-3.5 py-2.5">
             <span className="text-[12.5px] font-semibold text-ink">Notifications</span>
             {unread > 0 && (

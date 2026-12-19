@@ -202,7 +202,10 @@ pub fn build(state: AppState) -> Router {
         )
         .route("/admin/nodes/{id}/test", post(admin::test_node))
         .route("/admin/nodes/{id}/sync", post(admin::sync_node))
-        .route("/admin/nodes/{id}/repair-guests", post(admin::repair_guests))
+        .route(
+            "/admin/nodes/{id}/repair-guests",
+            post(admin::repair_guests),
+        )
         .route("/admin/discovery", get(admin::discovery))
         .route("/admin/import", post(admin::import_vms))
         .route(
@@ -297,7 +300,10 @@ pub fn build(state: AppState) -> Router {
             "/admin/templates",
             get(admin::list_templates).post(admin::upsert_template),
         )
-        .route("/admin/templates/{slug}", delete(admin::deactivate_template))
+        .route(
+            "/admin/templates/{slug}",
+            delete(admin::deactivate_template),
+        )
         .route(
             "/admin/announcements/{id}",
             delete(admin::delete_announcement),
@@ -317,7 +323,6 @@ pub fn build(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(mw::from_fn(crate::middleware::request_context))
-        .layer(mw::from_fn(crate::middleware::security_headers))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|_req: &axum::http::Request<_>| tracing::info_span!("http")),

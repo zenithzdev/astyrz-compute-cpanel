@@ -54,11 +54,10 @@ pub struct TicketMessage {
 const SUMMARY_SELECT: &str = "
     select t.id, t.customer_id, u.email as customer_email, v.name as server_name,
            t.subject, t.department, t.priority, t.status, t.created_at, t.updated_at,
-           (select count(*) from ticket_messages m where m.ticket_id = t.id) as message_count,
-           (select max(m.created_at) from ticket_messages m where m.ticket_id = t.id) as last_message_at
-    from tickets t
+           m.message_count, m.last_message_at";
+const SUMMARY_FROM: &str = "from tickets t
     join users u on u.id = t.customer_id
-    left join vms v on v.id = t.server_id";
+    left join vms v on v.id = t.server_id and v.customer_id=t.customer_id";
 
 pub async fn create(
     pool: &PgPool,
@@ -126,43 +125,41 @@ pub async fn find_owned(
     .await?)
 }
 
-pub async fn list(
+pub async fn page(
     pool: &PgPool,
     customer_id: Option<Uuid>,
     status: Option<&str>,
+    term: Option<&str>,
     limit: i64,
     offset: i64,
-) -> Result<Vec<TicketSummary>, StoreError> {
+) -> Result<(Vec<TicketSummary>, i64), StoreError> {
+    const FILTER: &str = "where ($1::uuid is null or t.customer_id=$1)
+        and ($2::text is null or t.status=$2)
+        and ($3::text is null or strpos(lower(t.subject),lower($3))>0
+            or strpos(lower(u.email),lower($3))>0 or strpos(lower(v.name),lower($3))>0
+            or t.id::text=lower($3))";
     let sql = format!(
-        "{SUMMARY_SELECT}
-         where ($1::uuid is null or t.customer_id = $1)
-           and ($2::text is null or t.status = $2)
-         order by coalesce((select max(m.created_at) from ticket_messages m where m.ticket_id = t.id), t.created_at) desc
-         limit $3 offset $4"
+        "{SUMMARY_SELECT} {SUMMARY_FROM}
+         cross join lateral (select count(*) as message_count,max(created_at) as last_message_at
+            from ticket_messages where ticket_id=t.id) m
+         {FILTER} order by coalesce(m.last_message_at,t.created_at) desc,t.id desc
+         limit $4 offset $5"
     );
-    Ok(sqlx::query_as::<_, TicketSummary>(&sql)
+    let rows = sqlx::query_as::<_, TicketSummary>(&sql)
         .bind(customer_id)
         .bind(status)
+        .bind(term)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
-        .await?)
-}
-
-pub async fn count(
-    pool: &PgPool,
-    customer_id: Option<Uuid>,
-    status: Option<&str>,
-) -> Result<i64, StoreError> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        "select count(*) from tickets t
-         where ($1::uuid is null or t.customer_id = $1)
-           and ($2::text is null or t.status = $2)",
-    )
-    .bind(customer_id)
-    .bind(status)
-    .fetch_one(pool)
-    .await?)
+        .await?;
+    let count = sqlx::query_scalar::<_, i64>(&format!("select count(*) {SUMMARY_FROM} {FILTER}"))
+        .bind(customer_id)
+        .bind(status)
+        .bind(term)
+        .fetch_one(pool)
+        .await?;
+    Ok((rows, count))
 }
 
 pub async fn messages(pool: &PgPool, ticket_id: Uuid) -> Result<Vec<TicketMessage>, StoreError> {
@@ -193,6 +190,17 @@ pub async fn add_message(
         "customer_reply"
     };
     let mut tx = pool.begin().await?;
+    // Serialize the customer reply with staff closure. An earlier HTTP check
+    // cannot prevent a concurrent close between validation and insertion.
+    let status =
+        sqlx::query_scalar::<_, String>("select status from tickets where id=$1 for update")
+            .bind(ticket_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::not_found("ticket"))?;
+    if status == "closed" && author_role != "staff" {
+        return Err(StoreError::Conflict("This ticket has been closed.".into()));
+    }
     let msg = sqlx::query_as::<_, TicketMessage>(
         "insert into ticket_messages (ticket_id, author_id, author_role, body)
          values ($1, $2, $3, $4)
@@ -206,7 +214,7 @@ pub async fn add_message(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query("update tickets set status = $2, updated_at = now() where id = $1")
+    sqlx::query("update tickets set status = $2, closed_at=null, updated_at = now() where id = $1")
         .bind(ticket_id)
         .bind(next_status)
         .execute(&mut *tx)

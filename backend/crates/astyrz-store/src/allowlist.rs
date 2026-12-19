@@ -1,8 +1,6 @@
 //! Per-server IP allowlist.
 //!
-//! Entries are applied inside the guest (an nftables allow set, plus fail2ban `ignoreip` and
-//! `unbanip` when fail2ban is installed) and to the node's own fail2ban, so a customer who
-//! mistypes a password can never end up locked out of their server or the panel.
+//! Entries are guest policy. They never authorize changes to host or panel access.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -13,7 +11,7 @@ use crate::models::AllowlistEntry;
 pub async fn list(pool: &PgPool, vm_id: Uuid) -> Result<Vec<AllowlistEntry>, StoreError> {
     Ok(sqlx::query_as::<_, AllowlistEntry>(
         "select id, vm_id, cidr::text as cidr, note, created_at
-         from vm_allowlist where vm_id = $1 order by created_at",
+         from vm_allowlist where vm_id = $1 order by created_at, id",
     )
     .bind(vm_id)
     .fetch_all(pool)
@@ -27,7 +25,23 @@ pub async fn add(
     note: Option<&str>,
     created_by: Option<Uuid>,
 ) -> Result<AllowlistEntry, StoreError> {
-    Ok(sqlx::query_as::<_, AllowlistEntry>(
+    let mut tx = pool.begin().await?;
+    sqlx::query("select id from vms where id=$1 for update")
+        .bind(vm_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if sqlx::query_scalar::<_, i64>("select count(*) from vm_allowlist where vm_id=$1 and cidr<>$2")
+        .bind(vm_id)
+        .bind(cidr)
+        .fetch_one(&mut *tx)
+        .await?
+        >= 128
+    {
+        return Err(StoreError::Conflict(
+            "Remove an existing guest allowlist entry before adding more.".into(),
+        ));
+    }
+    let entry = sqlx::query_as::<_, AllowlistEntry>(
         "insert into vm_allowlist (vm_id, cidr, note, created_by) values ($1, $2, $3, $4)
          on conflict (vm_id, cidr) do update set note = coalesce(excluded.note, vm_allowlist.note)
          returning id, vm_id, cidr::text as cidr, note, created_at",
@@ -36,8 +50,10 @@ pub async fn add(
     .bind(cidr)
     .bind(note)
     .bind(created_by)
-    .fetch_one(pool)
-    .await?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(entry)
 }
 
 pub async fn remove(pool: &PgPool, vm_id: Uuid, id: Uuid) -> Result<bool, StoreError> {
@@ -47,16 +63,4 @@ pub async fn remove(pool: &PgPool, vm_id: Uuid, id: Uuid) -> Result<bool, StoreE
         .execute(pool)
         .await?;
     Ok(r.rows_affected() > 0)
-}
-
-/// Every allowlisted network on the platform, used to build the node-level fail2ban ignore list.
-pub async fn all_on_node(pool: &PgPool, node_id: Uuid) -> Result<Vec<String>, StoreError> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "select a.cidr::text from vm_allowlist a join vms v on v.id = a.vm_id
-         where v.node_id = $1",
-    )
-    .bind(node_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
 }

@@ -125,8 +125,7 @@ pub async fn list(
         }
     }
     let tenant = Some(auth.id());
-    let rows = store::list(state.db.pool(), tenant, status, limit, offset).await?;
-    let total = store::count(state.db.pool(), tenant, status).await?;
+    let (rows, total) = store::page(state.db.pool(), tenant, status, None, limit, offset).await?;
     Ok(Json(
         json!({ "tickets": rows, "total": total, "limit": limit, "offset": offset }),
     ))
@@ -146,7 +145,7 @@ pub async fn create(
     auth: AuthUser,
     Json(body): Json<CreateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    auth.require(Permission::AccountRead)?;
+    auth.require(Permission::AccountWrite)?;
     let subject = check_subject(&body.subject)?;
     let text = check_body(&body.body)?;
     let department = one_of(
@@ -159,7 +158,7 @@ pub async fn create(
 
     // A ticket may point at a server the caller is looking at, but only one they own.
     if let Some(vm_id) = body.server_id {
-        let vm = store_vms::find_owned(state.db.pool(), vm_id, auth.tenant_filter())
+        let vm = store_vms::find_owned(state.db.pool(), vm_id, auth.account_filter())
             .await?
             .ok_or_else(ApiError::not_found)?;
         auth.require_vm_access(vm.customer_id)?;
@@ -192,7 +191,7 @@ pub async fn detail(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::AccountRead)?;
-    let ticket = store::find_owned(state.db.pool(), id, auth.tenant_filter())
+    let ticket = store::find_owned(state.db.pool(), id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     let messages = store::messages(state.db.pool(), ticket.id).await?;
@@ -210,8 +209,8 @@ pub async fn reply(
     Path(id): Path<Uuid>,
     Json(body): Json<ReplyBody>,
 ) -> ApiResult<Json<Value>> {
-    auth.require(Permission::AccountRead)?;
-    let ticket = store::find_owned(state.db.pool(), id, auth.tenant_filter())
+    auth.require(Permission::AccountWrite)?;
+    let ticket = store::find_owned(state.db.pool(), id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     if ticket.status == "closed" {
@@ -231,8 +230,8 @@ pub async fn close(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    auth.require(Permission::AccountRead)?;
-    let ticket = store::find_owned(state.db.pool(), id, auth.tenant_filter())
+    auth.require(Permission::AccountWrite)?;
+    let ticket = store::find_owned(state.db.pool(), id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     let updated = store::set_status(state.db.pool(), ticket.id, "closed").await?;
@@ -262,22 +261,11 @@ pub async fn admin_list(
             return Err(ApiError::validation_one("status", "Unknown status"));
         }
     }
-    let mut rows = store::list(state.db.pool(), None, status, limit, offset).await?;
-
-    // Free-text search runs over the page rather than the whole table: the queue is small and
-    // this keeps one parameterised query instead of string-built SQL.
-    if let Some(term) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let t = term.to_ascii_lowercase();
-        rows.retain(|r| {
-            r.subject.to_ascii_lowercase().contains(&t)
-                || r.customer_email.to_ascii_lowercase().contains(&t)
-                || r.server_name
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(&t))
-                || r.id.to_string() == t
-        });
+    let term = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if term.is_some_and(|v| v.len() > 256) {
+        return Err(ApiError::validation_one("q", "Search term is too long."));
     }
-    let total = store::count(state.db.pool(), None, status).await?;
+    let (rows, total) = store::page(state.db.pool(), None, status, term, limit, offset).await?;
     Ok(Json(
         json!({ "tickets": rows, "total": total, "open": store::open_count(state.db.pool(), None).await? }),
     ))

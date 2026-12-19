@@ -15,13 +15,13 @@ use astyrz_store::vms as store_vms;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-const INVOICE_STATUSES: [&str; 4] = ["draft", "open", "paid", "void"];
+const INVOICE_STATUSES: [&str; 6] = ["draft", "open", "issued", "overdue", "paid", "void"];
 const REQUEST_KINDS: [&str; 3] = ["upgrade", "downgrade", "cancel"];
 
 fn paging(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
@@ -58,13 +58,13 @@ pub async fn summary(State(state): State<AppState>, auth: AuthUser) -> ApiResult
     let tenant = Some(auth.id());
     let s = store::summary(state.db.pool(), tenant).await?;
     // Customers see their own service expiries; the fleet-wide list is an operator view.
-    let expiring = if auth.is_admin() {
+    let expiring = if auth.principal.can(Permission::CustomerAdmin) {
         store::expiring_services(state.db.pool(), 30).await?
     } else {
         Vec::new()
     };
     let payments = store::payments_for_customer(state.db.pool(), auth.id(), 10).await?;
-    let invoices = store::list_invoices(state.db.pool(), tenant, Some("open"), 5, 0).await?;
+    let invoices = store::outstanding_invoices(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({
         "summary": s,
         "open_invoices": invoices,
@@ -94,7 +94,7 @@ pub async fn invoice_detail(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::AccountRead)?;
-    let invoice = store::find_invoice_owned(state.db.pool(), id, auth.tenant_filter())
+    let invoice = store::find_invoice_owned(state.db.pool(), id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     let items = store::items(state.db.pool(), invoice.id).await?;
@@ -139,7 +139,7 @@ pub async fn create_request(
             "Use upgrade, downgrade or cancel",
         ));
     }
-    let vm = store_vms::find_owned(state.db.pool(), body.server_id, auth.tenant_filter())
+    let vm = store_vms::find_owned(state.db.pool(), body.server_id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     auth.require_vm_access(vm.customer_id)?;
@@ -149,17 +149,10 @@ pub async fn create_request(
         return Err(ApiError::validation_one("details", "Request is too large"));
     }
 
-    // One open request per server and kind: a queue of duplicates helps nobody.
-    let open = store::list_requests(state.db.pool(), Some(auth.id()), Some("pending"), 100).await?;
-    if open.iter().any(|r| r.server_id == vm.id && r.kind == kind) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "REQUEST_EXISTS",
-            "A request of this kind is already waiting for review.",
-        ));
-    }
-
-    let req = store::create_request(state.db.pool(), auth.id(), vm.id, &kind, details).await?;
+    let owner = vm
+        .customer_id
+        .ok_or_else(|| ApiError::conflict("Assign this server to a customer first."))?;
+    let req = store::create_request(state.db.pool(), owner, vm.id, &kind, details).await?;
     Ok((StatusCode::CREATED, Json(json!({ "request": req }))))
 }
 
@@ -168,7 +161,7 @@ pub async fn list_requests(
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::AccountRead)?;
-    let rows = store::list_requests(state.db.pool(), auth.tenant_filter(), None, 100).await?;
+    let rows = store::list_requests(state.db.pool(), auth.account_filter(), None, 100).await?;
     Ok(Json(json!({ "requests": rows })))
 }
 
@@ -341,14 +334,33 @@ pub async fn admin_mark_paid(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let provider = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider_ref = body
+        .provider_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if (method == "gateway" && (provider.is_none() || provider_ref.is_none()))
+        || (provider_ref.is_some() && provider.is_none())
+        || [provider, provider_ref, reference]
+            .into_iter()
+            .flatten()
+            .any(|v| v.len() > 256 || v.chars().any(char::is_control))
+    {
+        return Err(ApiError::validation_one("provider_ref","Use a provider and unique reference for gateway payments; keep references under 257 bytes."));
+    }
 
     match store::mark_paid(
         state.db.pool(),
         id,
         Some(auth.id()),
         method,
-        body.provider.as_deref(),
-        body.provider_ref.as_deref(),
+        provider,
+        provider_ref,
         reference,
     )
     .await
@@ -377,6 +389,7 @@ pub async fn admin_mark_paid(
                 json!({ "invoice": invoice, "payment": payment, "renewed": renewed }),
             ))
         }
+        Err(store::PayError::AssignmentChanged) => Err(ApiError::conflict("This service changed accounts or was cancelled. Review the invoice before recording payment.")),
         Err(store::PayError::AlreadyPaid) => Err(ApiError::new(
             StatusCode::CONFLICT,
             "ALREADY_PAID",
@@ -393,7 +406,7 @@ pub async fn admin_mark_paid(
             "This invoice totals zero and is settled automatically.",
         )),
         Err(store::PayError::Db(msg)) => {
-            tracing::error!(error = %msg, invoice = %id, "marking an invoice paid failed");
+            tracing::error!(invoice = %id, "marking an invoice paid failed");
             Err(ApiError::internal("invoice payment", msg))
         }
         Err(store::PayError::NotFound) => Err(ApiError::not_found()),
@@ -494,7 +507,7 @@ pub async fn admin_decide_request(
 
 /// Both the customer and the admin path render through here, after an ownership check.
 async fn render_pdf(state: &AppState, auth: &AuthUser, id: Uuid) -> ApiResult<Response> {
-    let invoice = store::find_invoice_owned(state.db.pool(), id, auth.tenant_filter())
+    let invoice = store::find_invoice_owned(state.db.pool(), id, auth.account_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
     let items = store::items(state.db.pool(), invoice.id).await?;
@@ -505,17 +518,30 @@ async fn render_pdf(state: &AppState, auth: &AuthUser, id: Uuid) -> ApiResult<Re
         .unwrap_or_else(|| "(unknown customer)".into());
 
     let bytes = pdf::invoice_pdf(&cfg, &invoice, &items, &email);
-    let filename = format!("{}.pdf", invoice.number);
-    Ok(Response::builder()
+    let number: String = invoice
+        .number
+        .chars()
+        .take(100)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!("{number}.pdf");
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/pdf")
         .header(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
+            HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                .map_err(|e| ApiError::internal("invoice filename", e))?,
         )
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
-        .map_err(|e| ApiError::internal("pdf", e))?)
+        .map_err(|e| ApiError::internal("pdf", e))
 }
 
 #[cfg(test)]

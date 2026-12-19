@@ -62,7 +62,7 @@ pub async fn list_for_vm(
 }
 
 pub async fn mark_running(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
-    sqlx::query("update backups set status = 'running' where id = $1")
+    sqlx::query("update backups set status = 'running' where id = $1 and status='queued'")
         .bind(id)
         .execute(pool)
         .await?;
@@ -78,7 +78,7 @@ pub async fn mark_ok(
     sqlx::query(
         "update backups set status = 'ok', volid = coalesce($2, volid),
                 size_bytes = coalesce($3, size_bytes), completed_at = now()
-         where id = $1",
+         where id = $1 and status in ('queued','running')",
     )
     .bind(id)
     .bind(volid)
@@ -91,7 +91,7 @@ pub async fn mark_ok(
 pub async fn mark_failed(pool: &PgPool, id: Uuid, message: &str) -> Result<(), StoreError> {
     sqlx::query(
         "update backups set status = 'failed', error_message = $2, completed_at = now()
-         where id = $1",
+         where id = $1 and status in ('queued','running')",
     )
     .bind(id)
     .bind(message)
@@ -129,11 +129,27 @@ pub async fn reconcile_stuck(pool: &PgPool, older_than_secs: i64) -> Result<u64,
     Ok(failed + timed_out)
 }
 
-pub async fn mark_deleted(pool: &PgPool, id: Uuid) -> Result<(), StoreError> {
-    sqlx::query("update backups set status = 'deleted' where id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+pub async fn mark_deleted(pool: &PgPool, vm: &Vm, id: Uuid) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "select id from vms where id=$1 and customer_id is not distinct from $2 for update",
+    )
+    .bind(vm.id)
+    .bind(vm.customer_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| StoreError::not_found("VM"))?;
+    if crate::operations::active_in_tx(&mut tx, vm.id).await? {
+        return Err(StoreError::Busy("A server operation".into()));
+    }
+    let r=sqlx::query("update backups set status='deleted' where id=$1 and vm_id=$2 and status in ('ok','failed','deleted')")
+        .bind(id).bind(vm.id).execute(&mut *tx).await?;
+    if r.rows_affected() != 1 {
+        return Err(StoreError::Conflict(
+            "Backup is not ready for deletion.".into(),
+        ));
+    }
+    tx.commit().await?;
     Ok(())
 }
 

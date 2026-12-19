@@ -4,7 +4,7 @@ const { chromium } = require('playwright')
 const BASE = process.env.BASE || 'http://localhost:4173'
 
 const me = {
-  user: { id: '1', email: 'ops@astyrz.com', role: 'admin', status: 'active', display_name: 'Nadia Ops', company: null, plan_id: null, totp_enabled: false, email_verified: true, last_login_at: null, created_at: new Date().toISOString() },
+  user: { id: '1', email: 'demo1@example.com', role: 'admin', status: 'active', display_name: 'Demo Admin', company: null, plan_id: null, totp_enabled: false, email_verified: true, last_login_at: null, created_at: new Date().toISOString() },
   permissions: ['*'],
   plan: { id: 'p', slug: 's', name: 'Growth', cpu_cores: 4, ram_mib: 8192, disk_gib: 80, bandwidth_mbps: 1000, ipv4_count: 1, ipv6_count: 1, max_vms: 2, snapshot_limit: 1, backup_limit: 1, price_cents: 100, currency: 'EUR', is_active: true },
   csrf_token: 't',

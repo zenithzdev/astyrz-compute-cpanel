@@ -23,10 +23,10 @@ pub async fn repair_node_guests(
     let provider = state
         .provider_for(node)
         .await
-        .map_err(|e| e.message.clone())?;
+        .map_err(|_| "The node provider is unavailable.".to_string())?;
     let guests = astyrz_proxmox::Hypervisor::list_guests(provider.as_ref(), &node.name)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.public_message().to_string())?;
 
     let mut sweep = Sweep {
         node: node.name.clone(),
@@ -40,7 +40,9 @@ pub async fn repair_node_guests(
         let cfg = match provider.guest_config_json(&node.name, vmid).await {
             Ok(c) => c,
             Err(e) => {
-                sweep.failed.push(json!({ "vmid": vmid, "error": e.to_string() }));
+                sweep
+                    .failed
+                    .push(json!({ "vmid": vmid, "error": e.public_message() }));
                 continue;
             }
         };
@@ -56,7 +58,7 @@ pub async fn repair_node_guests(
                 Ok(_) => fixes.push(format!("memory {from}->{to}")),
                 Err(e) => sweep
                     .failed
-                    .push(json!({ "vmid": vmid, "error": e.to_string() })),
+                    .push(json!({ "vmid": vmid, "error": e.public_message() })),
             }
         }
         if crate::guest_ops::hotplug_must_drop_memory(&cfg) {
@@ -68,7 +70,7 @@ pub async fn repair_node_guests(
                 Ok(_) => fixes.push(format!("hotplug={hp}")),
                 Err(e) => sweep
                     .failed
-                    .push(json!({ "vmid": vmid, "error": e.to_string() })),
+                    .push(json!({ "vmid": vmid, "error": e.public_message() })),
             }
         }
         if crate::guest_ops::config_needs_numa(&cfg)
@@ -81,92 +83,9 @@ pub async fn repair_node_guests(
         }
 
         if !fixes.is_empty() {
-            sweep
-                .repaired
-                .push(json!({ "vmid": vmid, "fixes": fixes }));
+            sweep.repaired.push(json!({ "vmid": vmid, "fixes": fixes }));
         }
     }
 
     Ok(sweep)
-}
-
-/// Keeps the node's own fail2ban from banning a customer whose server allowlists them.
-///
-/// `jail.local` is read after `jail.d/*.conf`, so the ignore list must be written there to win.
-/// The first run keeps a `.pre-astyrz` copy of the file.
-pub async fn sync_node_allowlist(
-    pool: &sqlx::PgPool,
-    node_id: uuid::Uuid,
-) -> Result<Vec<String>, String> {
-    let entries = astyrz_store::allowlist::all_on_node(pool, node_id)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let path = "/etc/fail2ban/jail.local";
-    let sidecar = "/etc/fail2ban/jail.local.astyrz-managed";
-    let original = std::fs::read_to_string(path).unwrap_or_default();
-    if original.is_empty() {
-        return Ok(entries); // fail2ban not configured here: nothing to keep in step
-    }
-    if !std::path::Path::new("/etc/fail2ban/jail.local.pre-astyrz").exists() {
-        let _ = std::fs::copy(path, "/etc/fail2ban/jail.local.pre-astyrz");
-    }
-
-    // Tokens this panel added last time are removed before re-adding, so an allowlist entry that
-    // was deleted in the UI disappears here too — while hand-written operator IPs survive.
-    let previously_managed: Vec<String> = std::fs::read_to_string(sidecar)
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-
-    let mut base: Vec<String> = Vec::new();
-    for line in original.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("ignoreip") {
-            let rest = rest.trim_start().trim_start_matches('=').trim_start();
-            for tok in rest.split_whitespace() {
-                let tok = tok.to_string();
-                if !previously_managed.contains(&tok) && !base.contains(&tok) {
-                    base.push(tok);
-                }
-            }
-        }
-    }
-    if base.is_empty() {
-        base.push("127.0.0.1/8".into());
-        base.push("::1".into());
-    }
-
-    let mut all = base.clone();
-    for e in &entries {
-        if !all.contains(e) {
-            all.push(e.clone());
-        }
-    }
-    let managed = format!("ignoreip = {}", all.join(" "));
-
-    let mut out = String::new();
-    let mut replaced = false;
-    for line in original.lines() {
-        if line.trim_start().starts_with("ignoreip") {
-            out.push_str(&managed);
-            out.push('\n');
-            replaced = true;
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    if !replaced {
-        out = out.replacen("[DEFAULT]", &format!("[DEFAULT]\n{managed}"), 1);
-    }
-
-    if out != original {
-        std::fs::write(path, out).map_err(|e| e.to_string())?;
-    }
-    let _ = std::fs::write(sidecar, entries.join("\n") + "\n");
-    let _ = std::process::Command::new("fail2ban-client")
-        .arg("reload")
-        .output();
-    Ok(entries)
 }

@@ -22,6 +22,8 @@ import { api, type Vm, type VmList } from './lib/api'
 import { BrandMark, BrandRow } from './brand'
 import { NotificationBell } from './pages/notifications'
 import { PageFade } from './components/PageFade'
+import { toast, useDialogFocus } from './ui'
+import { usePoll } from './lib/poll'
 
 type NavItem = { to: string; label: string; icon: typeof Server; adminOnly?: boolean }
 
@@ -78,17 +80,9 @@ export function AppShell() {
   useEffect(() => setDrawer(false), [location.pathname])
   useEffect(() => setMobileSearch(false), [location.pathname])
 
-  useEffect(() => {
-    if (!drawer) return
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setDrawer(false)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      document.body.style.overflow = prev
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [drawer])
+  const drawerRef = useDialogFocus<HTMLElement>(drawer, () => setDrawer(false))
+  const logout = () => void signOut().then(() => navigate('/login', { replace: true }))
+    .catch(() => toast('Sign-out could not be confirmed. Check your connection and try again.', 'bad'))
 
   const items = [...WORKSPACE, ...SYSTEM].filter((i) => !(i.adminOnly && user?.role !== 'admin'))
   const isActive = (to: string) => {
@@ -106,11 +100,12 @@ export function AppShell() {
 
   return (
     <div className="min-h-full bg-transparent">
+      <a href="#panel-main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[80] focus:rounded-md focus:bg-panel focus:p-3">Skip to content</a>
       <Sidebar
         items={items}
         isActive={isActive}
         userRole={user?.role}
-        onSignOut={() => void signOut().then(() => navigate('/login'))}
+        onSignOut={logout}
       />
 
       <AnimatePresence>
@@ -128,6 +123,9 @@ export function AppShell() {
             <motion.aside
               key="drawer"
               role="dialog"
+              ref={drawerRef}
+              tabIndex={-1}
+              aria-modal="true"
               aria-label="Navigation"
               initial={{ x: '-102%' }}
               animate={{ x: 0 }}
@@ -139,7 +137,7 @@ export function AppShell() {
                 items={items}
                 isActive={isActive}
                 userRole={user?.role}
-                onSignOut={() => void signOut().then(() => navigate('/login'))}
+                onSignOut={logout}
                 onClose={() => setDrawer(false)}
               />
             </motion.aside>
@@ -147,11 +145,12 @@ export function AppShell() {
         )}
       </AnimatePresence>
 
-      <div className="flex min-h-screen flex-col lg:pl-[232px]">
-        <header className="sticky top-2 z-30 mx-3 flex h-[60px] shrink-0 items-center gap-3 rounded-xl3 border border-line bg-panel px-4 shadow-card lg:mx-4">
+      <div className="flex min-h-screen flex-col lg:pl-[220px]">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-side/95 px-4 backdrop-blur-md sm:px-6 lg:px-8">
           <button
             type="button"
             onClick={() => setDrawer(true)}
+            aria-expanded={drawer}
             aria-label="Open navigation"
             className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-line text-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-ink lg:hidden"
           >
@@ -184,12 +183,7 @@ export function AppShell() {
             <ThemeToggle />
             <SystemPill />
             <NotificationBell />
-            {user?.role === 'admin' && (
-              <span className="hidden rounded border border-accent/35 bg-accent-soft px-2 py-[2px] text-[10px] font-semibold uppercase tracking-[0.06em] text-accentInk sm:inline">
-                admin
-              </span>
-            )}
-            <AccountMenu onSignOut={() => void signOut().then(() => navigate('/login'))} />
+            <AccountMenu onSignOut={logout} />
           </div>
         </header>
 
@@ -204,11 +198,11 @@ export function AppShell() {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-7">
+        <main id="panel-main" tabIndex={-1} className="mx-auto w-full min-w-0 max-w-[1360px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <PageFade id={pageKey}>{outlet}</PageFade>
         </main>
 
-        <footer className="safe-bottom mx-auto flex w-full max-w-[1440px] flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-4 text-[11.5px] text-dim sm:px-6 lg:px-8">
+        <footer className="safe-bottom mx-auto flex w-full max-w-[1360px] flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-4 text-[11.5px] text-dim sm:px-6 lg:px-8">
           <span>Astyrz Compute · control plane v1</span>
           <span>All actions are audited</span>
         </footer>
@@ -231,7 +225,7 @@ function Sidebar({
   onSignOut: () => void
 }) {
   return (
-    <aside className="fixed inset-y-0 left-0 z-30 hidden w-[232px] flex-col border-r border-line bg-side lg:flex">
+    <aside className="fixed inset-y-0 left-0 z-30 hidden w-[220px] flex-col border-r border-line bg-side lg:flex">
       <SidebarBody items={items} isActive={isActive} userRole={userRole} onSignOut={onSignOut} />
     </aside>
   )
@@ -254,13 +248,11 @@ function SidebarBody({
   const system = items.filter((i) => SYSTEM.some((s) => s.to === i.to))
   return (
     <>
-      <div className="m-3 flex shrink-0 items-center justify-between rounded-xl3 border border-line bg-panel px-3.5 py-3">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-line px-4">
         <Link to="/" className="transition-opacity hover:opacity-80" aria-label="Astyrz Compute home">
-          <BrandRow size={34} />
+          <BrandRow size={32} />
         </Link>
-        <span className="rounded-full border border-accent/30 bg-accent-soft px-1.5 py-[1px] text-[9.5px] font-semibold uppercase tracking-[0.06em] text-accentInk">
-          v1
-        </span>
+        <span className="text-[10px] font-medium uppercase tracking-[0.12em] text-dim">v1</span>
         {onClose && (
           <button
             type="button"
@@ -273,12 +265,12 @@ function SidebarBody({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 py-5 scroll-thin">
+      <div className="flex-1 overflow-y-auto px-2.5 py-5 scroll-thin">
         <NavGroup label="Workspace" items={workspace} isActive={isActive} userRole={userRole} />
         <NavGroup label="System" items={system} isActive={isActive} userRole={userRole} />
       </div>
 
-      <div className="shrink-0 border-t border-line p-3">
+      <div className="shrink-0 border-t border-line p-2.5">
         <PlanFootnote />
         <UserChip onSignOut={onSignOut} />
       </div>
@@ -299,7 +291,7 @@ function NavGroup({
 }) {
   return (
     <div className="mb-6 last:mb-0">
-      <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-[0.12em] text-dim">
+      <div className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.12em] text-dim">
         {label}
       </div>
       <nav className="flex flex-col gap-0.5" aria-label={label}>
@@ -317,24 +309,24 @@ function NavRow({ item, active }: { item: NavItem; active: boolean }) {
   return (
     <NavLink
       to={item.to}
-      className={`group relative flex items-center gap-2.5 rounded-xl px-3 py-[10px] text-[13.5px] font-medium transition-colors duration-150 ${
-        active ? 'text-accentInk' : 'text-muted hover:bg-hover hover:text-ink'
+      className={`group relative flex items-center gap-2.5 rounded-md px-3 py-2 text-[13px] font-medium transition-colors duration-150 ${
+        active ? 'bg-raised text-ink' : 'text-muted hover:bg-hover/60 hover:text-ink'
       }`}
     >
       {active && (
         <motion.span
           layoutId="nav-surface"
           transition={SPRING}
-          className="absolute inset-0 rounded-lg border border-accent/25 bg-accent-soft"
+          className="absolute inset-y-1.5 left-0 w-[2px] rounded-full bg-accent"
         />
       )}
       <item.icon
-        size={16}
+        size={15}
         strokeWidth={1.8}
         className={`relative shrink-0 ${active ? 'text-accent' : 'text-dim group-hover:text-muted'}`}
       />
       <span className="relative truncate">{item.label}</span>
-      {active && <ChevronRight size={13} className="relative ml-auto text-accent/70" />}
+      {active && <ChevronRight size={12} className="relative ml-auto text-dim" />}
     </NavLink>
   )
 }
@@ -343,9 +335,9 @@ function PlanFootnote() {
   const { me } = useSession()
   if (!me?.plan) return null
   return (
-    <div className="mb-2 rounded-md border border-line bg-raised px-3 py-2">
-      <div className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-dim">Plan</div>
-      <div className="mt-0.5 truncate text-[13px] font-medium text-ink">{me.plan.name}</div>
+    <div className="mb-2 flex items-baseline justify-between gap-2 px-1.5">
+      <span className="text-[10px] font-semibold uppercase tracking-[0.1em] text-dim">Plan</span>
+      <span className="truncate text-[12px] font-medium text-muted">{me.plan.name}</span>
     </div>
   )
 }
@@ -355,15 +347,17 @@ function UserChip({ onSignOut }: { onSignOut: () => void }) {
   if (!user) return null
   const initials = (user.display_name || user.email).slice(0, 2).toUpperCase()
   return (
-    <div className="flex items-center gap-2.5 rounded-md border border-line bg-panel p-2">
-      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-accent-soft text-[11.5px] font-semibold text-accentInk">
+    <div className="flex items-center gap-2.5 px-1 py-1.5">
+      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-raised text-[11px] font-semibold text-ink">
         {initials}
       </span>
       <div className="min-w-0 flex-1">
         <div className="truncate text-[12.5px] font-medium text-ink">
           {user.display_name || user.email}
         </div>
-        <div className="truncate text-[11.5px] text-dim">{user.email}</div>
+        <div className="mt-0.5 truncate text-[10.5px] font-semibold uppercase tracking-[0.08em] text-dim">
+          {user.role}
+        </div>
       </div>
       <button
         onClick={onSignOut}
@@ -382,25 +376,15 @@ function UserChip({ onSignOut }: { onSignOut: () => void }) {
 function SystemPill() {
   // Reflects the API's own readiness rather than inventing an uptime number.
   const [ok, setOk] = useState<boolean | null>(null)
-  useEffect(() => {
-    let alive = true
-    const check = () =>
-      fetch('/api/v1/ready')
-        .then((r) => r.ok)
-        .catch(() => false)
-        .then((v) => alive && setOk(v))
-    void check()
-    const t = setInterval(check, 30000)
-    return () => {
-      alive = false
-      clearInterval(t)
-    }
-  }, [])
+  usePoll(async signal => {
+    const ready = await api.get<{ status: string }>('/ready', signal).then(r => r.status === 'ready').catch(() => false)
+    if (!signal.aborted) setOk(ready)
+  }, 30000, true, 'ready')
 
   const label = ok === null ? 'Checking' : ok ? 'Operational' : 'Degraded'
   return (
     <span
-      className="hidden items-center gap-1.5 rounded border border-line bg-panel px-2 py-1 text-[11px] font-medium text-muted sm:inline-flex"
+      className="hidden items-center gap-1.5 px-1.5 py-1 text-[11px] font-medium text-muted sm:inline-flex"
       title="Control plane readiness"
     >
       <span
@@ -452,7 +436,7 @@ function Breadcrumb() {
           {i === crumbs.length - 1 ? (
             <span className="truncate font-medium text-ink">{c.label}</span>
           ) : (
-            <Link to={c.to} className="truncate text-muted transition-colors hover:text-ink">
+            <Link to={c.to} className="inline-flex min-h-[24px] items-center truncate text-muted transition-colors hover:text-ink">
               {c.label}
             </Link>
           )}
@@ -538,15 +522,17 @@ function GlobalSearch({
     }
     let alive = true
     setLoading(true)
+    const controller = new AbortController()
     const t = window.setTimeout(() => {
       api
-        .get<VmList>(`/vms?scope=${scope}&q=${encodeURIComponent(q)}&limit=6`)
+        .get<VmList>(`/vms?scope=${scope}&q=${encodeURIComponent(q)}&limit=6`, controller.signal)
         .then((r) => alive && setVms(r.vms))
         .catch(() => alive && setVms([]))
         .finally(() => alive && setLoading(false))
     }, 220)
     return () => {
       alive = false
+      controller.abort()
       window.clearTimeout(t)
     }
   }, [query, scope])
@@ -594,9 +580,9 @@ function GlobalSearch({
           }}
           placeholder="Search servers and pages"
           aria-label="Search servers and pages"
-          className="h-9 w-full rounded-md border border-line-strong bg-panel pl-9 pr-12 text-[13px] text-ink placeholder:text-dim transition-[border-color,box-shadow] hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+          className="h-9 w-full rounded-md border border-line bg-raised/60 pl-9 pr-12 text-[13px] text-ink placeholder:text-dim transition-colors hover:border-line-strong focus:border-accent focus:bg-panel focus:outline-none"
         />
-        <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-dim sm:block">
+        <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded bg-panel px-1.5 py-0.5 font-mono text-[10px] text-dim sm:block">
           /
         </kbd>
       </div>
@@ -726,9 +712,9 @@ function AccountMenu({ onSignOut }: { onSignOut: () => void }) {
         onClick={() => setOpen((v) => !v)}
         aria-label="Account menu"
         aria-expanded={open}
-        className="flex h-9 items-center gap-2 rounded-md border border-transparent px-1 transition-colors hover:border-line hover:bg-raised"
+        className="flex h-9 items-center gap-2 rounded-md px-1 transition-colors hover:bg-raised"
       >
-        <span className="grid h-7 w-7 place-items-center rounded-md bg-accent-soft text-[11px] font-semibold text-accentInk">
+        <span className="grid h-7 w-7 place-items-center rounded-md bg-raised text-[11px] font-semibold text-ink">
           {initials}
         </span>
         <span className="hidden max-w-[130px] truncate text-[12.5px] font-medium text-ink xl:block">

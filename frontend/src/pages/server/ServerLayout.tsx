@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { NavLink, useLocation, useOutlet, useOutletContext, useParams } from 'react-router-dom'
 import { usePoll } from '../../lib/poll'
 import {
@@ -23,7 +23,7 @@ import {
   Terminal,
   Timer,
 } from 'lucide-react'
-import { api, type Operation } from '../../lib/api'
+import { api, ApiFailure, type Operation } from '../../lib/api'
 import { Badge, Button, ErrorNote, PageHeader, SectionHeader, Skeleton, StateBadge } from '../../ui'
 import { motion } from 'framer-motion'
 import { FadeSlot } from '../../components/PageFade'
@@ -76,7 +76,7 @@ export type VmDetail = {
   guest_network?:
     | Array<{ name: string; mac?: string | null; addresses: Array<{ address: string; family: number; prefix?: number | null }> }>
     | null
-  operations?: Operation[]
+  recent_operations: Operation[]
   expires_at?: string | null
   plan_name?: string | null
   billing_state?: string | null
@@ -261,14 +261,27 @@ export function ServerLayout() {
   const location = useLocation()
   const [detail, setDetail] = useState<VmDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [stale, setStale] = useState(false)
+  const request = useRef<AbortController | null>(null)
+  const fullRefresh = useRef(0)
 
   const load = useCallback(async () => {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
     try {
-      const d = await api.get<VmDetail>(`/vms/${id}`)
+      const d = await api.get<VmDetail>(`/vms/${id}`, controller.signal)
+      if (controller.signal.aborted) return
       setDetail(d)
+      fullRefresh.current = Date.now()
+      setStale(!d.live)
       setError(null)
     } catch (e) {
+      if (controller.signal.aborted) return
       setError(e instanceof Error ? e.message : 'Could not load this server')
+      setDetail(null)
+    } finally {
+      if (request.current === controller) request.current = null
     }
   }, [id])
 
@@ -278,11 +291,27 @@ export function ServerLayout() {
 
   useEffect(() => {
     void load()
+    return () => request.current?.abort()
   }, [load])
 
-  // Live state: 4 s while the tab is visible. The provider call behind this is one status
-  // read, so the node cost is small and a start/stop badge flips without a manual refresh.
-  usePoll(load, 4000)
+  // Status needs a single provider read. Config, interfaces and activity change less often.
+  usePoll(async signal => {
+    if (request.current) return
+    if (!detail || Date.now() - fullRefresh.current >= 60000) return load()
+    const stamp = fullRefresh.current
+    try {
+      const live = await api.get<NonNullable<VmDetail['live']>>(`/vms/${id}/status`, signal)
+      if (signal.aborted || stamp !== fullRefresh.current || request.current) return
+      setDetail(prev => prev?.vm.id === id ? { ...prev, live } : prev)
+      setStale(false)
+    } catch (e) {
+      if (signal.aborted || stamp !== fullRefresh.current || request.current) return
+      if (e instanceof ApiFailure && [401, 403, 404].includes(e.status)) {
+        setDetail(null)
+        setError(e.message)
+      } else setStale(true)
+    }
+  }, detail?.live ? 6000 : 20000, true)
 
   if (error) {
     return (
@@ -295,7 +324,7 @@ export function ServerLayout() {
     )
   }
 
-  if (!detail) {
+  if (!detail || detail.vm.id !== id) {
     return (
       <div className="space-y-4">
         <Skeleton className="h-9 w-64" />
@@ -326,7 +355,7 @@ export function ServerLayout() {
       <div>
         <Link
           to="/servers"
-          className="mb-3 inline-flex items-center gap-1 text-[12px] font-medium text-muted transition-colors hover:text-ink"
+          className="mb-3 inline-flex min-h-[28px] items-center gap-1 text-[12px] font-medium text-muted transition-colors hover:text-ink"
         >
           ← Servers
         </Link>
@@ -358,19 +387,19 @@ export function ServerLayout() {
           }
           actions={
             <>
-              <Link to={`/servers/${id}/console`}>
-                <Button>
-                  <MonitorPlay size={14} /> Console
-                </Button>
+              <Link to={`/servers/${id}/console`} className="panel-link">
+                <MonitorPlay size={14} /> Console
               </Link>
-              <Link to={`/servers/${id}/power`}>
-                <Button variant="primary">
-                  <Power size={14} /> Power
-                </Button>
+              <Link to={`/servers/${id}/power`} className="panel-link panel-link-primary">
+                <Power size={14} /> Power
               </Link>
             </>
           }
         />
+        {stale && <div role="status" className="mt-3 flex flex-wrap items-center gap-3 text-sm text-muted">
+          Live status unavailable. Showing the last known state.
+          <Button size="sm" onClick={() => void load()}>Retry</Button>
+        </div>}
       </div>
 
       {/* Phone: the section list scrolls sideways as chips, so all destinations stay one
@@ -411,8 +440,8 @@ export function ServerLayout() {
       </div>
 
       <div className="lg:grid lg:grid-cols-[228px_minmax(0,1fr)] lg:gap-5">
-        <nav className="hidden min-w-0 lg:block">
-          <div className="bubble-card space-y-5 rounded-xl2 p-3 lg:sticky lg:top-[80px]">
+        <nav aria-label="Server sections" className="hidden min-w-0 lg:block">
+          <div className="bubble-card scroll-thin space-y-5 rounded-xl2 p-3 lg:sticky lg:top-[80px] lg:max-h-[calc(100dvh-100px)] lg:overflow-y-auto">
             {SECTIONS.map((group) => (
               <div key={group.group}>
                 <p className="mb-1.5 px-2 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-dim">
@@ -451,14 +480,7 @@ export function ServerLayout() {
         </nav>
 
         <div className="min-w-0">
-          <SectionHeader
-            title={active.label}
-            description={active.description}
-            className="mb-4"
-            badge={
-              active.to === '' ? <StateBadge state={online ? 'running' : state} /> : undefined
-            }
-          />
+          <SectionHeader title={active.label} description={active.description} className="mb-4" />
           <FadeSlot id={location.pathname}>{section}</FadeSlot>
         </div>
       </div>

@@ -16,11 +16,10 @@ use uuid::Uuid;
 
 async fn setup() -> Option<Db> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    assert!(
-        url.contains("test"),
-        "refusing to truncate a database that is not clearly a test database: {url}"
-    );
     let db = Db::connect(&url, 4).await.expect("connect test database");
+    db.assert_test_database()
+        .await
+        .expect("test database guard");
     db.migrate().await.expect("migrate test database");
     sqlx::query(
         "truncate discord_audit_logs, discord_recovery_jobs, discord_guild_consents,
@@ -64,7 +63,7 @@ async fn link(
             global_name: Some(name),
             discriminator: Some("0"),
             avatar_hash: None,
-            email: Some("member@example.test"),
+            email: Some("demo1@example.com"),
             email_verified: true,
         },
     )
@@ -106,10 +105,10 @@ async fn discord_store_end_to_end() {
     let pool = db.pool();
 
     // ---------------------------------------------------------------- linking
-    let u1 = user(pool, "dtest-one@example.test", "customer").await;
-    let u2 = user(pool, "dtest-two@example.test", "customer").await;
-    let u3 = user(pool, "dtest-three@example.test", "customer").await;
-    let u4 = user(pool, "dtest-four@example.test", "customer").await;
+    let u1 = user(pool, "demo2@example.com", "customer").await;
+    let u2 = user(pool, "demo3@example.com", "customer").await;
+    let u3 = user(pool, "demo4@example.com", "customer").await;
+    let u4 = user(pool, "demo5@example.com", "customer").await;
 
     let a1 = link(pool, u1, "111111111111111111", "amber").await;
     let a2 = link(pool, u2, "222222222222222222", "bramble").await;

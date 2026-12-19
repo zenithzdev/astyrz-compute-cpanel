@@ -30,9 +30,13 @@ done
 require_root
 require_owned_install
 detect_os
+guard_managed_path "${SERVICE_FILE}"
+guard_managed_path "${NGINX_SITE}"
 
 DB_NAME="$(state_get DB_NAME)"; DB_NAME="${DB_NAME:-$DEFAULT_DB_NAME}"
 DB_USER="$(state_get DB_USER)"; DB_USER="${DB_USER:-$DEFAULT_DB_USER}"
+validate_pg_identifier "${DB_NAME}" "database name"
+validate_pg_identifier "${DB_USER}" "database role"
 
 printf '\nThis will remove:\n'
 printf '  service      %s\n' "${APP_NAME}.service"
@@ -51,15 +55,23 @@ printf '\n'
 confirm "Remove the installation?" || { log "aborted — nothing was changed"; exit 0; }
 
 step "Stopping ${APP_NAME}"
-systemctl stop "${APP_NAME}.service" 2>/dev/null || true
-systemctl disable "${APP_NAME}.service" 2>/dev/null || true
+systemctl stop "${APP_NAME}.service" 2>/dev/null ||
+  die "could not stop ${APP_NAME}; uninstall aborted"
+systemctl disable "${APP_NAME}.service" 2>/dev/null ||
+  die "could not disable ${APP_NAME}; uninstall aborted"
 rm -f "${SERVICE_FILE}"
 systemctl daemon-reload
 systemctl reset-failed "${APP_NAME}.service" 2>/dev/null || true
 ok "service removed"
 
 if [[ -f "${NGINX_SITE}" ]] && grep -q 'ASTYRZ Compute' "${NGINX_SITE}"; then
-  rm -f "${NGINX_LINK}" "${NGINX_SITE}"
+  if [[ ! -e "${NGINX_LINK}" ]] ||
+     [[ -L "${NGINX_LINK}" && "$(readlink -f -- "${NGINX_LINK}")" == "${NGINX_SITE}" ]]; then
+    rm -f -- "${NGINX_LINK}"
+  else
+    warn "leaving unrelated nginx entry ${NGINX_LINK} untouched"
+  fi
+  rm -f -- "${NGINX_SITE}"
   nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
   ok "nginx site removed"
 fi

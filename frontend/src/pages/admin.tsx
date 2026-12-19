@@ -6,6 +6,7 @@ import { AutomationTab } from './admin-automation'
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiFailure, fmt, type Plan } from '../lib/api'
 import { useSession } from '../lib/session'
+import { usePoll } from '../lib/poll'
 import {
   Badge,
   Button,
@@ -127,19 +128,16 @@ function OverviewTab() {
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const load = async () => {
-      try {
-        setData(await api.get<Overview>('/admin/overview'))
-        setError(null)
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed')
-      }
+  usePoll(async signal => {
+    try {
+      const next = await api.get<Overview>('/admin/overview', signal)
+      if (signal.aborted) return
+      setData(next)
+      setError(null)
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : 'Failed')
     }
-    void load()
-    const t = setInterval(load, 15000)
-    return () => clearInterval(t)
-  }, [])
+  }, 15000, true, 'overview')
 
   if (error) return <ErrorNote>{error}</ErrorNote>
   if (!data) return <Skeleton className="h-40" />

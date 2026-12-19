@@ -1,9 +1,7 @@
 //! Persistence layer for Astyrz Compute.
 //!
-//! Every SQL statement in the product lives in this crate. The API never composes SQL and
-//! never sees a `PgPool` directly, which is what keeps tenant filtering auditable: you can
-//! grep this crate for `customer_id` and see every place ownership is enforced at the
-//! query level (the API enforces it again in `may_touch_vm`, deliberately redundant).
+//! Shared database access and migration entry points. Some routes also use the pool
+//! directly; enforce ownership both in SQL and in the API tenant guard.
 
 pub mod allowlist;
 pub mod backups;
@@ -34,6 +32,20 @@ pub struct Db {
 }
 
 impl Db {
+    /// Test fixtures may reset tables. Validate the actual database, never its DSN
+    /// (a username, hostname, or password could contain the word "test").
+    pub async fn assert_test_database(&self) -> Result<(), StoreError> {
+        let name: String = sqlx::query_scalar("select current_database()")
+            .fetch_one(&self.pool)
+            .await?;
+        if !name.ends_with("_test")
+            || std::env::var("ASTYRZ_DISPOSABLE_TEST_DB").as_deref() != Ok("1")
+        {
+            return Err(StoreError::Conflict("Integration tests require a disposable *_test database and ASTYRZ_DISPOSABLE_TEST_DB=1".into()));
+        }
+        Ok(())
+    }
+
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)

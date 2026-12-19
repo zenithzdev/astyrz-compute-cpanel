@@ -16,7 +16,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use astyrz_core::rbac::Permission;
-use astyrz_core::resources::{Allocation, Bytes};
 use astyrz_proxmox::Hypervisor;
 use astyrz_store::{operations, vms as store_vms};
 
@@ -43,15 +42,19 @@ fn norm_timeframe(t: Option<&str>) -> &'static str {
 pub async fn dashboard(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmRead)?;
 
-    let vms = store_vms::list_for_customer(state.db.pool(), auth.id(), 100, 0).await?;
-    let running = vms.iter().filter(|v| v.state == "running").count();
-    let stopped = vms.iter().filter(|v| v.state == "stopped").count();
-    let paused = vms.iter().filter(|v| v.state == "paused").count();
+    let pool = state.db.pool();
+    let (totals, recent, announcements, usage, plan) = tokio::try_join!(
+        store_vms::totals(pool, Some(auth.id())),
+        operations::list_recent(pool, auth.tenant_filter(), 12, 0),
+        astyrz_store::platform::list_active_announcements(pool, 5),
+        store_vms::usage_for_customer(pool, auth.id()),
+        astyrz_store::platform::plan_for_user(pool, auth.id()),
+    )?;
 
     let allocated = json!({
-        "vcpus": vms.iter().map(|v| v.vcpus).sum::<i32>(),
-        "memory_mib": vms.iter().map(|v| v.memory_mib).sum::<i32>(),
-        "disk_gib": vms.iter().map(|v| v.disk_gib).sum::<i32>(),
+        "vcpus": totals.vcpus,
+        "memory_mib": totals.memory_mib,
+        "disk_gib": totals.disk_gib,
     });
 
     // Node health is operator data: a customer only ever sees their own servers' resources.
@@ -59,18 +62,19 @@ pub async fn dashboard(State(state): State<AppState>, auth: AuthUser) -> ApiResu
     let mut nodes = Vec::new();
     let mut live_totals =
         json!({ "cpu_fraction": 0.0, "mem_used_bytes": 0i64, "mem_total_bytes": 0i64 });
-    let mut seen = std::collections::HashSet::new();
-    for vm in vms.iter().filter(|_| auth.is_admin()) {
-        if !seen.insert(vm.node_id) {
-            continue;
-        }
-        let Ok(node) = state.node_by_id(vm.node_id).await else {
+    let ids = if auth.principal.can(Permission::NodeRead) {
+        sqlx::query_scalar::<_, Uuid>("select distinct node_id from vms where customer_id=$1")
+            .bind(auth.id())
+            .fetch_all(pool)
+            .await?
+    } else {
+        Vec::new()
+    };
+    for node_id in ids {
+        let Ok(node) = state.node_by_id(node_id).await else {
             continue;
         };
-        let Ok(provider) = state.provider_for(&node).await else {
-            continue;
-        };
-        if let Ok(st) = provider.node_status(&node.name).await {
+        if let Ok(st) = state.node_status(&node).await {
             live_totals["cpu_fraction"] =
                 json!(live_totals["cpu_fraction"].as_f64().unwrap_or(0.0) + st.cpu.unwrap_or(0.0));
             live_totals["mem_used_bytes"] =
@@ -91,37 +95,32 @@ pub async fn dashboard(State(state): State<AppState>, auth: AuthUser) -> ApiResu
         }
     }
 
-    let mem_alloc = Allocation::new(Bytes(0), Bytes(0));
-    let _ = mem_alloc; // allocation percentages are computed client-side from the raw numbers
-
-    let recent = operations::list_recent(state.db.pool(), auth.tenant_filter(), 12).await?;
-    let announcements =
-        astyrz_store::platform::list_active_announcements(state.db.pool(), 5).await?;
-    let usage = store_vms::usage_for_customer(state.db.pool(), auth.id()).await?;
-    let plan = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await?;
-
+    if !nodes.is_empty() {
+        live_totals["cpu_fraction"] =
+            json!(live_totals["cpu_fraction"].as_f64().unwrap_or(0.0) / nodes.len() as f64);
+    }
     Ok(Json(json!({
         "counts": {
-            "total": vms.len(),
-            "running": running,
-            "stopped": stopped,
-            "paused": paused,
+            "total": totals.total,
+            "running": totals.running,
+            "stopped": totals.stopped,
+            "paused": totals.paused,
         },
         "allocated": allocated,
         "live": live_totals,
         "nodes": nodes,
         "recent_activity": recent,
         "announcements": announcements,
-        "account": {
+        "account": auth.principal.can(Permission::AccountRead).then(|| json!({
             "email": auth.user.email,
             "display_name": auth.user.display_name,
             "created_at": auth.user.created_at,
             "last_login_at": auth.user.last_login_at,
             "email_verified": auth.user.email_verified_at.is_some(),
             "totp_enabled": auth.user.totp_enabled,
-        },
-        "usage": usage,
-        "limits": plan.as_ref().map(|p| p.limits()),
+        })),
+        "usage": auth.principal.can(Permission::AccountRead).then_some(usage),
+        "limits": plan.filter(|_| auth.principal.can(Permission::AccountRead)).map(|p| p.limits()),
     })))
 }
 
@@ -148,13 +147,31 @@ pub async fn vm_metrics(
         Ok(provider) => match provider.rrd(&node_name, vm.vmid as u32, timeframe).await {
             Ok(p) => (p, true, None),
             Err(e) => {
-                tracing::warn!(vm = %vm.id, vmid = vm.vmid, error = %e, "RRD metrics unavailable");
-                (Vec::new(), false, Some("Metrics are temporarily unavailable from the node."))
+                tracing::warn!(
+                    vm = %vm.id,
+                    vmid = vm.vmid,
+                    error = e.public_message(),
+                    "RRD metrics unavailable"
+                );
+                (
+                    Vec::new(),
+                    false,
+                    Some("Metrics are temporarily unavailable from the node."),
+                )
             }
         },
         Err(e) => {
-            tracing::warn!(vm = %vm.id, node = %node.name, error = %e.message, "node provider unavailable for metrics");
-            (Vec::new(), false, Some("The node is not reachable right now."))
+            tracing::warn!(
+                vm = %vm.id,
+                node = %node.name,
+                error = %e.message,
+                "node provider unavailable for metrics"
+            );
+            (
+                Vec::new(),
+                false,
+                Some("The node is not reachable right now."),
+            )
         }
     };
 
@@ -173,15 +190,17 @@ pub async fn announcements(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
-    let _ = auth;
+    auth.require(Permission::AccountRead)?;
     let rows = astyrz_store::platform::list_active_announcements(state.db.pool(), 20).await?;
     Ok(Json(json!({ "announcements": rows })))
 }
 
 pub async fn templates(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
-    let _ = auth;
+    auth.require(Permission::VmRead)?;
     let rows = astyrz_store::nodes::list_templates(state.db.pool(), true).await?;
-    Ok(Json(json!({ "templates": rows })))
+    Ok(Json(json!({ "templates": rows,
+        "reinstall_enabled": std::env::var("ASTYRZ_ALLOW_REINSTALL").as_deref()==Ok("1")
+    })))
 }
 
 // ---------------------------------------------------------------- websocket
@@ -194,7 +213,16 @@ pub async fn ws_upgrade(
     if auth.require(Permission::VmRead).is_err() {
         return ApiError::forbidden().into_response();
     }
-    ws.on_upgrade(move |socket| stream_loop(state, auth, socket))
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| async move {
+            auth.supervise(
+                &state,
+                None,
+                stream_loop(state.clone(), auth.clone(), socket),
+            )
+            .await;
+        })
 }
 
 async fn stream_loop(state: AppState, auth: AuthUser, socket: WebSocket) {
@@ -208,7 +236,11 @@ async fn stream_loop(state: AppState, auth: AuthUser, socket: WebSocket) {
                 let frame = match build_frame(&state, &auth).await {
                     Ok(f) => f,
                     Err(e) => {
-                        let _ = tx.send(Message::Text(json!({"type":"error","message": e.message}).to_string().into())).await;
+                        tracing::warn!(user = %auth.id(), code = e.code, "dashboard websocket frame failed");
+                        let _ = tx.send(Message::Text(json!({
+                            "type": "error",
+                            "message": "Dashboard updates are temporarily unavailable."
+                        }).to_string().into())).await;
                         break;
                     }
                 };
@@ -232,16 +264,19 @@ async fn stream_loop(state: AppState, auth: AuthUser, socket: WebSocket) {
 }
 
 async fn build_frame(state: &AppState, auth: &AuthUser) -> ApiResult<Value> {
-    let vms = store_vms::list_for_customer(state.db.pool(), auth.id(), 100, 0).await?;
+    const MAX_FRAME_VMS: u32 = 1000;
+    let mut vms =
+        store_vms::list_for_customer(state.db.pool(), auth.id(), MAX_FRAME_VMS + 1, 0).await?;
+    let truncated = vms.len() > MAX_FRAME_VMS as usize;
+    vms.truncate(MAX_FRAME_VMS as usize);
 
     let mut items = Vec::with_capacity(vms.len());
     let mut node_cache: std::collections::HashMap<Uuid, Value> = std::collections::HashMap::new();
 
-    for vm in vms.iter().filter(|_| auth.is_admin()) {
-        if !node_cache.contains_key(&vm.node_id) {
+    for vm in &vms {
+        if auth.principal.can(Permission::NodeRead) && !node_cache.contains_key(&vm.node_id) {
             let node = state.node_by_id(vm.node_id).await?;
-            let provider = state.provider_for(&node).await?;
-            let value = match provider.node_status(&node.name).await {
+            let value = match state.node_status(&node).await {
                 Ok(st) => json!({
                     "id": node.id,
                     "name": node.name,
@@ -253,12 +288,11 @@ async fn build_frame(state: &AppState, auth: &AuthUser) -> ApiResult<Value> {
                     "disk_used_bytes": st.disk_used(),
                     "disk_total_bytes": st.disk_total(),
                 }),
-                Err(e) => {
-                    json!({ "id": node.id, "name": node.name, "status": "unreachable", "error": e.to_string() })
+                Err(_) => {
+                    json!({ "id": node.id, "name": node.name, "status": "unreachable" })
                 }
             };
             node_cache.insert(vm.node_id, value);
-            let _ = node_cache.get(&vm.node_id);
         }
 
         items.push(json!({
@@ -272,6 +306,7 @@ async fn build_frame(state: &AppState, auth: &AuthUser) -> ApiResult<Value> {
 
     Ok(json!({
         "type": "snapshot",
+        "truncated": truncated,
         "ts": chrono::Utc::now(),
         "vms": items,
         "nodes": node_cache.values().cloned().collect::<Vec<_>>(),

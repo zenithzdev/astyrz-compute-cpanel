@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use astyrz_core::power::{PowerAction, PowerIntent, VmState};
-use astyrz_core::quota::{self, QuotaRequest};
+use astyrz_core::rbac::Permission;
 use astyrz_core::validation;
 use astyrz_core::SnapshotName;
 use astyrz_proxmox::Hypervisor;
@@ -59,11 +59,19 @@ async fn live_state(state: &AppState, vm: &Vm) -> ApiResult<VmState> {
     Ok(live)
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+fn idempotency_key(headers: &HeaderMap) -> ApiResult<Option<&str>> {
     headers
         .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.chars().take(120).collect())
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 120)
+                .ok_or_else(|| {
+                    ApiError::validation_one("idempotency-key", "Use 1 to 120 ASCII characters.")
+                })
+        })
+        .transpose()
 }
 
 // ---------------------------------------------------------------- list / detail
@@ -112,33 +120,57 @@ pub async fn list(
     }
 
     let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let rows = match (scope.as_str(), search) {
-        ("all", None) => store_vms::list_all(state.db.pool(), None, limit, offset).await?,
-        ("all", Some(term)) => {
-            store_vms::list_all(state.db.pool(), Some(term), limit, offset).await?
+    if search.is_some_and(|term| term.len() > 256) {
+        return Err(ApiError::validation_one(
+            "q",
+            "Search terms are limited to 256 bytes.",
+        ));
+    }
+    let owner = match scope.as_str() {
+        "all" | "unassigned" => None,
+        "mine" => Some(auth.id()),
+        _ => {
+            return Err(ApiError::validation_one(
+                "scope",
+                "Unknown inventory scope.",
+            ))
         }
-        ("unassigned", _) => store_vms::list_unassigned(state.db.pool(), limit, offset).await?,
-        _ => store_vms::list_for_customer(state.db.pool(), auth.id(), limit, offset).await?,
     };
-
-    let total = match scope.as_str() {
-        "all" => store_vms::count_all(state.db.pool()).await?,
-        "unassigned" => store_vms::count_unassigned(state.db.pool()).await?,
-        _ => store_vms::count_for_customer(state.db.pool(), Some(auth.id())).await?,
+    let (rows, total) = store_vms::inventory_page(
+        state.db.pool(),
+        owner,
+        scope == "unassigned",
+        search,
+        limit,
+        offset,
+    )
+    .await?;
+    let ids: Vec<_> = rows.iter().map(|v| v.id).collect();
+    let addresses = if auth.principal.can(Permission::VmNetworkRead) {
+        store_vms::primary_addresses(state.db.pool(), &ids, auth.tenant_filter()).await?
+    } else {
+        Default::default()
     };
 
     // Owner labels are only meaningful (and only safe) for an operator view.
-    let owners = if auth.is_admin() {
+    let owners = if auth.principal.can(Permission::CustomerAdmin) {
         let ids: Vec<uuid::Uuid> = rows.iter().filter_map(|v| v.customer_id).collect();
         store_vms::owner_emails(state.db.pool(), &ids).await?
     } else {
         Default::default()
     };
 
+    let uptimes = state.uptimes.read().await;
     let vms = rows
         .iter()
         .map(|v| {
             let mut obj = vm_json(v);
+            obj["primary_ip"] = json!(addresses.get(&v.id));
+            let uptime = uptimes
+                .get(&(v.node_id, v.vmid))
+                .filter(|(at, _)| at.elapsed().as_secs() < 45 && v.state == "running")
+                .map(|(at, seconds)| seconds.saturating_add(at.elapsed().as_secs()));
+            obj["uptime_secs"] = json!(uptime);
             if let Some(email) = v.customer_id.and_then(|id| owners.get(&id)) {
                 obj["owner_email"] = json!(email);
             }
@@ -176,6 +208,7 @@ pub async fn detail(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
@@ -190,41 +223,51 @@ pub async fn detail(
         }
     };
 
-    let live = match &provider {
-        Some(p) => p.guest_status(&node_name, vm.vmid as u32).await.ok(),
-        None => None,
-    };
-    let config = match &provider {
-        Some(p) => p.guest_config(&node_name, vm.vmid as u32).await.ok(),
-        None => None,
-    };
-    let ips = store_vms::list_ips(state.db.pool(), vm.id).await?;
-    let recent = operations::list_for_vm(state.db.pool(), vm.id, 10, 0).await?;
-
-    // Guest-reported addresses come straight from the QEMU agent on the node. They are real
-    // observations, clearly labelled as such, so a VM whose address lives outside the panel's
-    // own inventory still shows what the guest actually uses.
-    let guest_network = match &provider {
-        Some(p) => match p.agent_interfaces(&node_name, vm.vmid as u32).await {
-            Ok(ifaces) => Some(
-                ifaces
-                    .into_iter()
-                    .filter(|i| !i.addresses.is_empty())
-                    .collect::<Vec<_>>(),
-            ),
-            // The agent may be missing or the guest off: addresses are a fallback layer, so
-            // this is worth a log line, never an error to the customer.
-            Err(e) => {
-                tracing::warn!(vm = %vm.id, vmid = vm.vmid, error = %e, "guest agent interfaces unavailable");
-                None
+    let network = auth.principal.can(Permission::VmNetworkRead);
+    let (ips, recent) = tokio::try_join!(
+        async {
+            if network {
+                store_vms::list_ips(state.db.pool(), vm.id).await
+            } else {
+                Ok(vec![])
             }
         },
-        None => None,
+        operations::list_for_vm(state.db.pool(), vm.id, auth.tenant_filter(), 10, 0)
+    )?;
+    let (live, config, guest_network) = match &provider {
+        Some(p) => {
+            let vmid = vm.vmid as u32;
+            let timeout = std::time::Duration::from_secs(5);
+            let (status, cfg, interfaces) = tokio::join!(
+                tokio::time::timeout(timeout, p.guest_status(&node_name, vmid)),
+                tokio::time::timeout(timeout, p.guest_config(&node_name, vmid)),
+                async {
+                    if !network {
+                        return None;
+                    }
+                    tokio::time::timeout(timeout, p.agent_interfaces(&node_name, vmid))
+                        .await
+                        .ok()?
+                        .ok()
+                }
+            );
+            (
+                status.ok().and_then(Result::ok),
+                cfg.ok().and_then(Result::ok),
+                interfaces.map(|ifaces| {
+                    ifaces
+                        .into_iter()
+                        .filter(|i| !i.addresses.is_empty())
+                        .collect::<Vec<_>>()
+                }),
+            )
+        }
+        None => (None, None, None),
     };
 
     // An operator needs to know whose machine they are about to touch. Customers never see
     // this field, because for them the owner is always themselves.
-    let owner_email = if auth.is_admin() {
+    let owner_email = if auth.principal.can(Permission::CustomerAdmin) {
         match vm.customer_id {
             Some(cid) => astyrz_store::users::find_by_id(state.db.pool(), cid)
                 .await?
@@ -266,7 +309,7 @@ pub async fn detail(
             "onboot": c.onboot,
             "agent": c.agent,
             "scsihw": c.scsihw,
-            "net0": c.net0,
+            "net0": if network { c.net0 } else { None },
             "disks": c.disks,
         })),
         "network": ips,
@@ -279,6 +322,7 @@ pub async fn status(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
@@ -302,6 +346,7 @@ pub async fn config(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
@@ -310,6 +355,10 @@ pub async fn config(
     // Proxmox masks some of these for API tokens, but do not depend on it: anything in the
     // raw config that looks like a stored credential is blanked before it leaves the panel.
     redact_credentials(&mut c.raw);
+    if !auth.principal.can(Permission::VmNetworkRead) {
+        c.raw = Value::Null;
+        c.net0 = None;
+    }
     Ok(Json(json!({ "config": c })))
 }
 
@@ -320,7 +369,19 @@ fn redact_credentials(v: &mut Value) {
         Value::Object(map) => {
             for (k, val) in map.iter_mut() {
                 let k = k.to_ascii_lowercase();
-                if k.contains("password") || k.contains("secret") || k.ends_with("_key") {
+                if [
+                    "password",
+                    "passwd",
+                    "secret",
+                    "token",
+                    "privatekey",
+                    "ticket",
+                ]
+                .iter()
+                .any(|s| k.contains(s))
+                    || k.ends_with("_key")
+                    || matches!(k.as_str(), "args" | "cipass" | "authorization")
+                {
                     *val = Value::String("********".into());
                 } else {
                     redact_credentials(val);
@@ -352,6 +413,7 @@ pub async fn power(
     let vm = load_vm(&state, &auth, id).await?;
 
     let action = parse_action(&body.action)?;
+    let key = idempotency_key(&headers)?;
     if action.requires_confirmation() && body.confirm != Some(true) {
         return Err(ApiError::validation_one(
             "confirm",
@@ -391,21 +453,43 @@ pub async fn power(
         .guest_config_json(&node_name, vm.vmid as u32)
         .await
         .ok();
-    if let Some(lock) = live_cfg
+    if live_cfg
         .as_ref()
         .and_then(|c| c.get("lock"))
         .and_then(|v| v.as_str())
+        .is_some()
     {
         // Reporting this beats queueing behind a task that may hold the lock for minutes.
-        return Err(ApiError::conflict(format!(
-            "Proxmox is still finishing a '{}' task on this server. Try again in a moment.",
-            lock
-        )));
+        return Err(ApiError::conflict(
+            "The server is still finishing another task. Try again in a moment.",
+        ));
+    }
+
+    // Reserve the VM before even a configuration repair mutates the provider.
+    let (op, created) = operations::enqueue(
+        state.db.pool(),
+        operations::NewOperation {
+            kind: &format!("power.{}", action.as_str()),
+            vm_id: Some(vm.id),
+            node_id: Some(vm.node_id),
+            customer_id: vm.customer_id,
+            actor_id: Some(auth.id()),
+            idempotency_key: key,
+            payload: json!({ "action": action.as_str() }),
+            timeout_secs: 180,
+        },
+    )
+    .await?;
+    if !created {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "operation": op, "replayed": true })),
+        ));
     }
 
     // Pre-flight a known PVE conflict: `hotplug` with memory/cpu requires NUMA, and PVE only
     // reports it inside the start task (after the API already answered 200). Detect and
-    // repair before queueing so the customer never sees a failed start.
+    // repair after reserving the operation, before issuing a start.
     if matches!(
         action,
         PowerAction::Start | PowerAction::Reboot | PowerAction::Reset | PowerAction::Resume
@@ -413,7 +497,10 @@ pub async fn power(
         if let Some(cfg) = live_cfg.clone() {
             // RAM must sit on the 512 MiB grid for memory hotplug to work at all.
             if let Some((current, aligned)) = crate::guest_ops::misaligned_memory(&cfg) {
-                let form = [("memory", aligned.to_string()), ("balloon", aligned.to_string())];
+                let form = [
+                    ("memory", aligned.to_string()),
+                    ("balloon", aligned.to_string()),
+                ];
                 if provider
                     .set_guest_config(&node_name, vm.vmid as u32, &form)
                     .await
@@ -465,8 +552,12 @@ pub async fn power(
                 }
             }
             if crate::guest_ops::config_needs_numa(&cfg)
-                && crate::guest_ops::repair_numa_hotplug(provider.as_ref(), &node_name, vm.vmid as u32)
-                    .await
+                && crate::guest_ops::repair_numa_hotplug(
+                    provider.as_ref(),
+                    &node_name,
+                    vm.vmid as u32,
+                )
+                .await
             {
                 tracing::info!(vm = %vm.id, vmid = vm.vmid, "enabled NUMA before start (memory hotplug)");
                 let _ = astyrz_store::platform::audit(
@@ -487,30 +578,6 @@ pub async fn power(
         }
     }
 
-    // Queue first: the unique index guarantees only one in-flight op per VM.
-    let (op, created) = operations::enqueue(
-        state.db.pool(),
-        operations::NewOperation {
-            kind: &format!("power.{}", action.as_str()),
-            vm_id: Some(vm.id),
-            node_id: Some(vm.node_id),
-            customer_id: vm.customer_id,
-            actor_id: Some(auth.id()),
-            idempotency_key: idempotency_key(&headers).as_deref(),
-            payload: json!({ "action": action.as_str() }),
-            timeout_secs: 180,
-        },
-    )
-    .await?;
-
-    if !created {
-        // Idempotent replay of the same request.
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({ "operation": op, "replayed": true })),
-        ));
-    }
-
     let mut attempt = provider
         .power(&node_name, vm.vmid as u32, action, Some(45))
         .await;
@@ -518,10 +585,12 @@ pub async fn power(
     // Self-heal a known PVE config conflict: `hotplug=...,memory` without NUMA makes every
     // start fail with "NUMA needs to be enabled for memory hotplug". Enabling NUMA is a
     // config-only change that keeps live RAM resizing working, so repair and retry once.
-    if let Err(e) = &attempt {
-        if crate::guest_ops::is_numa_hotplug_error(&e.to_string()) {
+    if let Err(astyrz_proxmox::ProviderError::Api { message, .. }) = &attempt {
+        if crate::guest_ops::is_numa_hotplug_error(message) {
             tracing::warn!(vm = %vm.id, vmid = vm.vmid, "repairing NUMA/hotplug conflict before retry");
-            if crate::guest_ops::repair_numa_hotplug(provider.as_ref(), &node_name, vm.vmid as u32).await {
+            if crate::guest_ops::repair_numa_hotplug(provider.as_ref(), &node_name, vm.vmid as u32)
+                .await
+            {
                 let _ = astyrz_store::platform::audit(
                     state.db.pool(),
                     astyrz_store::platform::AuditEntry {
@@ -543,22 +612,10 @@ pub async fn power(
         }
     }
 
-    match attempt
-    {
+    match attempt {
         Ok(task) => {
             operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
-            let _ = store_vms::set_state(
-                state.db.pool(),
-                vm.id,
-                match action.target_state() {
-                    VmState::Running => "running",
-                    VmState::Stopped => "stopped",
-                    VmState::Paused => "paused",
-                    VmState::Suspended => "suspended",
-                    VmState::Unknown => "unknown",
-                },
-            )
-            .await;
+            // A UPID acknowledges submission. Only observed status updates inventory.
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -571,14 +628,7 @@ pub async fn power(
         }
         Err(e) => {
             let err = ApiError::from(e);
-            operations::fail(
-                state.db.pool(),
-                op.id,
-                err.code,
-                &err.message,
-                err.status.is_server_error(),
-            )
-            .await?;
+            operations::fail(state.db.pool(), op.id, err.code, &err.message, false).await?;
             Err(err)
         }
     }
@@ -611,9 +661,11 @@ pub async fn operations(
     Path(id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let (limit, offset) = validation::pagination(q.limit, q.offset);
-    let rows = operations::list_for_vm(state.db.pool(), vm.id, limit, offset).await?;
+    let rows = operations::list_for_vm(state.db.pool(), vm.id, auth.tenant_filter(), limit, offset)
+        .await?;
     Ok(Json(json!({ "operations": rows })))
 }
 
@@ -623,8 +675,10 @@ pub async fn list_operations(
     auth: AuthUser,
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (limit, _) = validation::pagination(q.limit, q.offset);
-    let rows = operations::list_recent(state.db.pool(), auth.tenant_filter(), limit).await?;
+    auth.require(Permission::VmRead)?;
+    let (limit, offset) = validation::pagination(q.limit, q.offset);
+    let rows =
+        operations::list_recent(state.db.pool(), auth.tenant_filter(), limit, offset).await?;
     Ok(Json(json!({ "operations": rows })))
 }
 
@@ -633,6 +687,7 @@ pub async fn operation(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let op = operations::find_owned(state.db.pool(), id, auth.tenant_filter())
         .await?
         .ok_or_else(ApiError::not_found)?;
@@ -652,7 +707,7 @@ pub async fn resize(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<Uuid>,
-    Json(body): Json<ResizeBody>,
+    Json(mut body): Json<ResizeBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     auth.require(astyrz_core::rbac::Permission::VmResize)?;
     let vm = load_vm(&state, &auth, id).await?;
@@ -683,50 +738,21 @@ pub async fn resize(
             ));
         }
     }
+    // PVE aligns memory to its hotplug grid. Check and persist that same value.
+    body.memory_mib = body.memory_mib.map(|m| m.div_ceil(512) * 512);
     if let Some(d) = body.disk_gib {
+        if d == 0 || d > i32::MAX as u32 {
+            return Err(ApiError::validation_one("disk_gib", "Invalid disk size."));
+        }
         if d < vm.disk_gib as u32 {
             return Err(ApiError::validation_one("disk_gib", "Disks can only grow."));
-        }
-    }
-
-    // Quota: compute the delta against the tenant's plan before touching the hypervisor.
-    let plan = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await?;
-    if let Some(plan) = plan {
-        let usage = store_vms::usage_for_customer(state.db.pool(), auth.id()).await?;
-        let delta_cores = body
-            .vcpus
-            .map(|v| (i64::from(v) - i64::from(vm.vcpus as u16)).max(0) as u32)
-            .unwrap_or(0);
-        let delta_ram = body
-            .memory_mib
-            .map(|m| (i64::from(m) - i64::from(vm.memory_mib)).max(0) as u32)
-            .unwrap_or(0);
-        let delta_disk = body
-            .disk_gib
-            .map(|d| (i64::from(d) - i64::from(vm.disk_gib)).max(0) as u32)
-            .unwrap_or(0);
-        let violations = quota::check(
-            plan.limits(),
-            usage.to_quota_usage(),
-            QuotaRequest {
-                cores: delta_cores,
-                ram_mib: delta_ram,
-                disk_gib: delta_disk,
-                ..Default::default()
-            },
-        );
-        if !violations.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::PAYMENT_REQUIRED,
-                violations[0].code(),
-                violations[0].message(),
-            ));
         }
     }
 
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
+    let disk_target = body.disk_gib.filter(|&d| d > vm.disk_gib as u32);
 
     let (op, created) = operations::enqueue(
         state.db.pool(),
@@ -745,13 +771,14 @@ pub async fn resize(
     debug_assert!(created);
 
     // CPU and RAM are hot-pluggable on these guests; disk growth is too (virtio-scsi + discard).
+    let mut pending = None;
     if body.vcpus.is_some() || body.memory_mib.is_some() {
         match provider
             .set_resources(&node_name, vm.vmid as u32, body.vcpus, body.memory_mib)
             .await
         {
             Ok(Some(task)) => {
-                operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
+                pending = Some(task.upid);
             }
             Ok(None) => {}
             Err(e) => {
@@ -762,15 +789,34 @@ pub async fn resize(
         }
     }
 
-    let mut new_disk = None;
-    if let Some(target) = body.disk_gib {
+    // Never overwrite a provider task ID. A second change waits until the first is final.
+    if let Some(target) = disk_target {
+        if let Some(upid) = pending.take() {
+            if !matches!(
+                provider
+                    .wait_for_task(&node_name, &upid, std::time::Duration::from_secs(60))
+                    .await,
+                Ok(astyrz_proxmox::TaskOutcome::Ok)
+            ) {
+                operations::fail(
+                    state.db.pool(),
+                    op.id,
+                    "RESIZE_UNCONFIRMED",
+                    "Resource update could not be confirmed. Check the node before retrying.",
+                    false,
+                )
+                .await?;
+                return Err(ApiError::conflict(
+                    "Resource update could not be confirmed. Disk resize was not submitted.",
+                ));
+            }
+        }
         match provider
             .resize_disk(&node_name, vm.vmid as u32, "scsi0", target)
             .await
         {
             Ok(task) => {
-                operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
-                new_disk = Some(target as i32);
+                pending = Some(task.upid);
             }
             Err(e) => {
                 let err = ApiError::from(e);
@@ -780,14 +826,26 @@ pub async fn resize(
         }
     }
 
-    store_vms::set_spec(
-        state.db.pool(),
-        vm.id,
-        body.vcpus.map(i32::from),
-        body.memory_mib.map(|m| m as i32),
-        new_disk,
-    )
-    .await?;
+    // Do not persist CPU/RAM for a combined resize until the disk operation has also been
+    // accepted. If the disk submission fails, the inventory remains the pre-request snapshot
+    // instead of claiming a partially applied resource change. When a provider task is pending,
+    // the job loop refreshes the complete config after it succeeds.
+    if disk_target.is_none() && pending.is_none() {
+        store_vms::set_spec(
+            state.db.pool(),
+            vm.id,
+            body.vcpus.map(i32::from),
+            body.memory_mib.map(|m| m as i32),
+            None,
+        )
+        .await?;
+    }
+
+    if let Some(upid) = &pending {
+        operations::attach_upid(state.db.pool(), op.id, upid).await?;
+    } else {
+        operations::succeed(state.db.pool(), op.id, None).await?;
+    }
 
     let _ = astyrz_store::platform::audit(
         state.db.pool(),
@@ -806,7 +864,9 @@ pub async fn resize(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({ "operation_id": op.id, "state": "queued" })),
+        Json(
+            json!({ "operation_id": op.id, "state": if pending.is_some() { "queued" } else { "succeeded" } }),
+        ),
     ))
 }
 
@@ -849,6 +909,7 @@ pub async fn list_snapshots(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
@@ -882,18 +943,15 @@ pub async fn create_snapshot(
         None => SnapshotName::timestamped("snap", Utc::now()),
     };
 
-    // Plan snapshot limit.
-    if let Some(plan) = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await? {
-        if let Some(limit) = plan.snapshot_limit {
-            let used = store_vms::count_snapshots_for_customer(state.db.pool(), auth.id()).await?;
-            if used >= limit.max(0) as u32 {
-                return Err(ApiError::new(
-                    StatusCode::PAYMENT_REQUIRED,
-                    "QUOTA_SNAPSHOTS",
-                    format!("Your plan allows {limit} snapshots and you have {used}."),
-                ));
-            }
-        }
+    if body
+        .description
+        .as_ref()
+        .is_some_and(|s| s.len() > 1024 || s.contains('\0'))
+    {
+        return Err(ApiError::validation_one(
+            "description",
+            "Use up to 1024 bytes without null characters.",
+        ));
     }
 
     let node = state.node_by_id(vm.node_id).await?;
@@ -909,7 +967,7 @@ pub async fn create_snapshot(
             customer_id: vm.customer_id,
             actor_id: Some(auth.id()),
             idempotency_key: None,
-            payload: json!({ "name": name.as_str() }),
+            payload: json!({ "name": name.as_str(), "description": body.description }),
             timeout_secs: state.cfg.task_timeout_secs as i64,
         },
     )
@@ -926,13 +984,6 @@ pub async fn create_snapshot(
     {
         Ok(task) => {
             operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
-            store_vms::record_snapshot(
-                state.db.pool(),
-                vm.id,
-                name.as_str(),
-                body.description.as_deref(),
-            )
-            .await?;
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({ "operation_id": op.id, "name": name.as_str() })),
@@ -983,7 +1034,6 @@ pub async fn delete_snapshot(
             } else {
                 operations::succeed(state.db.pool(), op.id, None).await?;
             }
-            store_vms::delete_snapshot_record(state.db.pool(), vm.id, name.as_str()).await?;
             Ok((StatusCode::ACCEPTED, Json(json!({ "operation_id": op.id }))))
         }
         Err(e) => {
@@ -1050,6 +1100,7 @@ pub async fn list_backups(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let rows = astyrz_store::backups::list_for_vm(state.db.pool(), vm.id, 50).await?;
     Ok(Json(json!({ "backups": rows })))
@@ -1069,75 +1120,76 @@ pub async fn create_backup(
     auth.require(astyrz_core::rbac::Permission::VmBackup)?;
     let vm = load_vm(&state, &auth, id).await?;
 
-    if let Some(plan) = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await? {
-        if let Some(limit) = plan.backup_limit {
-            let used = store_vms::usage_for_customer(state.db.pool(), auth.id())
-                .await?
-                .backups;
-            if used >= limit.max(0) as u32 {
-                return Err(ApiError::new(
-                    StatusCode::PAYMENT_REQUIRED,
-                    "QUOTA_BACKUPS",
-                    format!("Your plan allows {limit} backups and you have {used}."),
-                ));
-            }
-        }
-    }
+    let result = submit_backup(&state, &vm, body.storage.as_deref(), Some(auth.id()), None).await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
 
+pub(crate) async fn submit_backup(
+    state: &AppState,
+    vm: &Vm,
+    requested: Option<&str>,
+    actor: Option<Uuid>,
+    job: Option<Uuid>,
+) -> ApiResult<Value> {
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
 
     // Pick a storage that actually accepts backups.
-    let storage = match body.storage {
-        Some(s) => s,
-        None => {
-            let all = provider.storages(&node_name).await?;
-            all.iter()
-                .find(|s| s.supports("backup"))
-                .map(|s| s.storage.clone())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "NO_BACKUP_STORAGE",
-                        "No storage on this node accepts backups.",
-                    )
-                })?
-        }
-    };
+    let all = provider.storages(&node_name).await?;
+    let storage = astyrz_worker::choose_backup_storage(
+        all.iter()
+            .filter(|s| requested.is_none_or(|name| name == s.storage))
+            .filter(|s| {
+                !s.storage.is_empty()
+                    && s.storage
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && !s.storage.starts_with('.')
+            })
+            .map(|s| {
+                (
+                    s.storage.as_str(),
+                    s.active != Some(0) && s.supports("backup"),
+                    s.avail,
+                )
+            }),
+    )
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NO_BACKUP_STORAGE",
+            "No matching active storage accepts backups.",
+        )
+    })?;
 
-    let (op, _) = operations::enqueue(
+    let key = job.map(|id| format!("scheduled-backup:{id}"));
+    let (op, created) = operations::enqueue(
         state.db.pool(),
         operations::NewOperation {
             kind: "backup.create",
             vm_id: Some(vm.id),
             node_id: Some(vm.node_id),
             customer_id: vm.customer_id,
-            actor_id: Some(auth.id()),
-            idempotency_key: None,
-            // backup_id is merged into the payload right after the row exists, so the
-            // task follow loop can mark this backup ok/failed when vzdump concludes.
+            actor_id: actor,
+            idempotency_key: key.as_deref(),
             payload: json!({ "storage": storage }),
             timeout_secs: 7200,
         },
     )
     .await?;
 
-    let backup = astyrz_store::backups::create(
-        state.db.pool(),
-        vm.id,
-        &storage,
-        "manual",
-        Some(op.id),
-        None,
-    )
-    .await?;
-    astyrz_store::operations::merge_payload(
-        state.db.pool(),
-        op.id,
-        &json!({ "backup_id": backup.id }),
-    )
-    .await?;
+    let backup_id: Uuid = serde_json::from_value(op.payload["backup_id"].clone())
+        .map_err(|e| ApiError::internal("backup reservation", e))?;
+    let response = json!({ "operation_id": op.id, "backup_id": backup_id, "storage": storage });
+    if !created {
+        if op.pve_upid.is_none() || op.state == "failed" {
+            return Err(ApiError::conflict(
+                "The scheduled backup requires reconciliation.",
+            ));
+        }
+        return Ok(response);
+    }
 
     match provider
         .backup(&node_name, vm.vmid as u32, &storage, "snapshot")
@@ -1145,16 +1197,12 @@ pub async fn create_backup(
     {
         Ok(task) => {
             operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
-            astyrz_store::backups::mark_running(state.db.pool(), backup.id).await?;
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({ "operation_id": op.id, "backup_id": backup.id, "storage": storage })),
-            ))
+            astyrz_store::backups::mark_running(state.db.pool(), backup_id).await?;
+            Ok(response)
         }
         Err(e) => {
             let err = ApiError::from(e);
             operations::fail(state.db.pool(), op.id, err.code, &err.message, false).await?;
-            astyrz_store::backups::mark_failed(state.db.pool(), backup.id, &err.message).await?;
             Err(err)
         }
     }
@@ -1175,7 +1223,7 @@ pub async fn delete_backup(
     }
     // Records are marked deleted; the volume itself is removed through the Proxmox task log
     // by an admin action, so a customer cannot delete another tenant's archive by volume id.
-    astyrz_store::backups::mark_deleted(state.db.pool(), backup.id).await?;
+    astyrz_store::backups::mark_deleted(state.db.pool(), &vm, backup.id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1195,7 +1243,10 @@ pub async fn restore_backup(
     let backup = astyrz_store::backups::find_by_id(state.db.pool(), bid)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    if backup.vm_id != vm.id || backup.status != "ok" || backup.volid.is_none() {
+    if backup.vm_id != vm.id {
+        return Err(ApiError::not_found());
+    }
+    if backup.status != "ok" || backup.volid.is_none() {
         return Err(ApiError::conflict("That backup is not ready to restore."));
     }
     if !body.confirm {
@@ -1253,6 +1304,7 @@ pub async fn network(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::VmNetworkRead)?;
     let vm = load_vm(&state, &auth, id).await?;
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
@@ -1294,7 +1346,7 @@ pub async fn set_primary_ip(
 ) -> ApiResult<Json<Value>> {
     auth.require(astyrz_core::rbac::Permission::VmNetworkWrite)?;
     let vm = load_vm(&state, &auth, id).await?;
-    let ok = store_vms::set_primary_ip(state.db.pool(), vm.id, ip_id).await?;
+    let ok = store_vms::set_primary_ip(state.db.pool(), &vm, ip_id).await?;
     if !ok {
         return Err(ApiError::not_found());
     }
@@ -1315,12 +1367,9 @@ pub async fn set_rdns(
     auth.require(astyrz_core::rbac::Permission::VmNetworkWrite)?;
     let vm = load_vm(&state, &auth, id).await?;
     let rdns = validation::hostname(&body.rdns).map_err(|e| ApiError::validation(vec![e]))?;
-    let ok = store_vms::set_rdns(state.db.pool(), vm.id, ip_id, &rdns).await?;
+    let ok = store_vms::set_rdns(state.db.pool(), &vm, ip_id, &rdns).await?;
     if !ok {
         return Err(ApiError::not_found());
-    }
-    if let Ok(Some(addr)) = store_vms::ip_address_by_id(state.db.pool(), ip_id).await {
-        let _ = astyrz_store::ipam::sync_rdns_for_vm(state.db.pool(), vm.id, &addr, &rdns).await;
     }
     // Reverse DNS is published by the operator's DNS provider; the panel records the request
     // and the response says so instead of implying it is already live.
@@ -1339,14 +1388,9 @@ pub async fn release_ip(
 ) -> ApiResult<Json<Value>> {
     auth.require(astyrz_core::rbac::Permission::VmNetworkWrite)?;
     let vm = load_vm(&state, &auth, id).await?;
-    let address = store_vms::ip_address_by_id(state.db.pool(), ip_id).await?;
-    let ok = store_vms::remove_ip(state.db.pool(), vm.id, ip_id).await?;
+    let ok = store_vms::remove_ip(state.db.pool(), &vm, ip_id).await?;
     if !ok {
         return Err(ApiError::not_found());
-    }
-    // Keep the pool ledger in step: an address removed from a server returns to the pool.
-    if let Some(addr) = address {
-        let _ = astyrz_store::ipam::free_for_vm_address(state.db.pool(), vm.id, &addr).await;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -1403,12 +1447,7 @@ pub async fn reinstall(
         return Err(ApiError::rate_limited(d.retry_after_secs));
     }
 
-    // 5) no conflicting operation of any kind may be in flight on this VM.
-    if astyrz_store::operations::count_active_for_vm(state.db.pool(), vm.id).await? > 0 {
-        return Err(ApiError::conflict(
-            "Another operation is already running on this server. Wait for it to finish.",
-        ));
-    }
+    // The store enforces one active operation atomically after replay matching.
 
     // 6) the operating system must exist, be provisioned, and be usable on this node.
     let template = astyrz_store::nodes::find_template(state.db.pool(), &body.template)
@@ -1419,6 +1458,30 @@ pub async fn reinstall(
             "That operating system is not provisioned on any node yet.",
         ));
     };
+    if !template.is_active || template_vmid == vm.vmid || template_vmid <= 0 {
+        return Err(ApiError::conflict("This operating system is unavailable."));
+    }
+    if template.min_disk_gib > vm.disk_gib {
+        return Err(ApiError::conflict("This image needs a larger boot disk."));
+    }
+    if let Some(ids) = body.ssh_key_ids.as_ref() {
+        let found = sqlx::query_scalar::<_, i64>(
+            "select count(*) from ssh_keys where user_id=$1 and id=any($2)",
+        )
+        .bind(vm.customer_id)
+        .bind(ids)
+        .fetch_one(state.db.pool())
+        .await?;
+        if ids.len() > 64
+            || ids.len() != found as usize
+            || (!ids.is_empty() && !template.requires_cloudinit)
+        {
+            return Err(ApiError::validation_one(
+                "ssh_key_ids",
+                "Select distinct keys belonging to the server owner on a cloud-init image.",
+            ));
+        }
+    }
     if let Some(t_node) = template.node_id {
         if t_node != vm.node_id {
             return Err(ApiError::conflict(
@@ -1461,15 +1524,21 @@ pub async fn reinstall(
         ));
     }
 
-    // 8) the guest must not be locked by the hypervisor (backup/clone/migrate in progress).
-    if let Some(lock) = cfg.get("lock").and_then(|v| v.as_str()) {
-        return Err(ApiError::conflict(format!(
-            "The server is locked by Proxmox ({lock}). Try again when that task finishes."
-        )));
+    // 8) verify both the source template and the actual guest.
+    let guest = provider
+        .guest_config_json(&node_name, vm.vmid as u32)
+        .await?;
+    if cfg.get("lock").is_some()
+        || guest.get("lock").is_some()
+        || guest["template"].as_i64() == Some(1)
+    {
+        return Err(ApiError::conflict(
+            "The server or template is locked or unavailable.",
+        ));
     }
 
     // 9) queue the operation and record the destructive intent in the audit log.
-    let (op, _) = operations::enqueue(
+    let (op, created) = operations::enqueue(
         state.db.pool(),
         operations::NewOperation {
             kind: "vm.reinstall",
@@ -1477,9 +1546,10 @@ pub async fn reinstall(
             node_id: Some(vm.node_id),
             customer_id: vm.customer_id,
             actor_id: Some(auth.id()),
-            idempotency_key: idempotency_key(&headers).as_deref(),
+            idempotency_key: idempotency_key(&headers)?,
             payload: json!({
                 "template": template.slug,
+                "template_vmid": template_vmid,
                 "step": 0,
                 "ssh_key_ids": body.ssh_key_ids,
                 "ip": ip,
@@ -1488,6 +1558,14 @@ pub async fn reinstall(
         },
     )
     .await?;
+    if !created {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "operation_id": op.id, "state": op.state, "template": template.slug, "replayed": true
+            })),
+        ));
+    }
     astyrz_store::platform::audit(
         state.db.pool(),
         astyrz_store::platform::AuditEntry {
@@ -1501,7 +1579,7 @@ pub async fn reinstall(
             metadata: json!({ "template": template.slug, "vmid": vm.vmid, "operation_id": op.id }),
         },
     )
-    .await;
+    .await?;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -1529,18 +1607,32 @@ pub async fn clone_vm(
     auth.require(astyrz_core::rbac::Permission::VmClone)?;
     let vm = load_vm(&state, &auth, id).await?;
     let hostname = validation::hostname(&body.name).map_err(|e| ApiError::validation(vec![e]))?;
+    if body.customer_id.is_some() {
+        auth.require(Permission::VmCreate)?;
+        if vm.customer_id.is_some() && vm.customer_id != body.customer_id {
+            return Err(ApiError::conflict(
+                "A server containing customer data cannot be cloned into another account.",
+            ));
+        }
+    }
 
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
     let node_name = vm.node_name.clone().unwrap_or(node.name.clone());
 
     // Allocate a free VMID inside the Proxmox range.
-    let used: std::collections::HashSet<i32> = provider
+    let mut used: std::collections::HashSet<i32> = provider
         .list_guests(&node_name)
         .await?
         .into_iter()
         .map(|g| g.vmid as i32)
         .collect();
+    used.extend(
+        sqlx::query_scalar::<_, i32>("select vmid from vms where node_id=$1")
+            .bind(vm.node_id)
+            .fetch_all(state.db.pool())
+            .await?,
+    );
     let new_vmid = (100..999).find(|v| !used.contains(v)).ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -1550,24 +1642,31 @@ pub async fn clone_vm(
     })?;
 
     let owner = body.customer_id.or(auth.tenant_filter());
-    let task = provider
-        .clone_guest(&node_name, vm.vmid as u32, new_vmid as u32, &hostname, true)
-        .await?;
-
     let (op, _) = operations::enqueue(
         state.db.pool(),
         operations::NewOperation {
             kind: "vm.clone",
-            vm_id: None,
+            vm_id: Some(vm.id),
             node_id: Some(vm.node_id),
-            customer_id: owner,
+            customer_id: vm.customer_id,
             actor_id: Some(auth.id()),
             idempotency_key: None,
-            payload: json!({ "source_vmid": vm.vmid, "new_vmid": new_vmid, "name": hostname }),
+            payload: json!({ "source_vmid": vm.vmid, "new_vmid": new_vmid, "name": hostname, "target_owner":owner }),
             timeout_secs: state.cfg.task_timeout_secs as i64,
         },
     )
     .await?;
+    let task = match provider
+        .clone_guest(&node_name, vm.vmid as u32, new_vmid as u32, &hostname, true)
+        .await
+    {
+        Ok(task) => task,
+        Err(e) => {
+            let err = ApiError::from(e);
+            operations::fail(state.db.pool(), op.id, err.code, &err.message, false).await?;
+            return Err(err);
+        }
+    };
     operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
 
     Ok((
@@ -1579,6 +1678,7 @@ pub async fn clone_vm(
 // ---------------------------------------------------------------- usage / plan
 
 pub async fn usage(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let usage = store_vms::usage_for_customer(state.db.pool(), auth.id()).await?;
     let plan = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({
@@ -1589,6 +1689,7 @@ pub async fn usage(State(state): State<AppState>, auth: AuthUser) -> ApiResult<J
 }
 
 pub async fn plan(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let plan = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({ "plan": plan })))
 }

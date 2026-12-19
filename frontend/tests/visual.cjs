@@ -6,8 +6,9 @@ const { chromium } = require('playwright')
 const fs = require('fs')
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8090'
-const EMAIL = process.env.EMAIL || 'ops@astyrz.test'
-const PASSWORD = process.env.PASSWORD || 'Correct-Horse-Battery-9'
+const EMAIL = process.env.EMAIL
+const PASSWORD = process.env.PASSWORD
+if (!EMAIL || !PASSWORD) throw new Error('EMAIL and PASSWORD are required')
 const OUT = 'screenshots/v2'
 
 async function main() {

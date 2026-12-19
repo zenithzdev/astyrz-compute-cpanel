@@ -26,8 +26,10 @@ export class ApiFailure extends Error {
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1'
 
 let csrfToken: string | null = null
-export function setCsrfToken(t: string | null) {
+let accountId: string | null = null
+export function setCsrfToken(t: string | null, id: string | null = null) {
   csrfToken = t
+  accountId = id
 }
 export function getCsrfToken() {
   return csrfToken
@@ -43,6 +45,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
  * required" error, fetch the current token once and replay the request.
  */
 async function send<T>(path: string, init: RequestInit, allowRetry: boolean): Promise<T> {
+  const account = accountId
+  const sentToken = csrfToken
   const method = (init.method ?? 'GET').toUpperCase()
   const headers = new Headers(init.headers)
   if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
@@ -50,7 +54,10 @@ async function send<T>(path: string, init: RequestInit, allowRetry: boolean): Pr
     headers.set('x-csrf-token', csrfToken)
   }
 
-  const res = await fetch(`${BASE}${path}`, { ...init, headers, credentials: 'same-origin' })
+  const signal = method === 'GET'
+    ? AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(30000)])
+    : init.signal
+  const res = await fetch(`${BASE}${path}`, { ...init, signal, headers, credentials: 'same-origin' })
 
   if (res.status === 204) return undefined as T
 
@@ -62,19 +69,22 @@ async function send<T>(path: string, init: RequestInit, allowRetry: boolean): Pr
     const code = err?.code ?? 'REQUEST_FAILED'
 
     if (allowRetry && (code === 'CSRF_MISSING' || code === 'CSRF_INVALID')) {
-      const fresh = await fetch(`${BASE}/me`, { credentials: 'same-origin' })
+      const fresh = await fetch(`${BASE}/me`, { credentials: 'same-origin', signal: AbortSignal.timeout(10000) })
       if (fresh.ok) {
-        const me = safeJson(await fresh.text()) as { csrf_token?: string } | null
-        if (me?.csrf_token) {
-          csrfToken = me.csrf_token
+        const me = safeJson(await fresh.text()) as MeResponse | null
+        if (account && accountId === account && me?.user?.id === account && me.csrf_token) {
+          setCsrfToken(me.csrf_token, account)
           return send<T>(path, init, false)
         }
+        if (account === accountId) window.dispatchEvent(new Event('astyrz:signed-out'))
+      } else if (fresh.status === 401 && sentToken === csrfToken) {
+        window.dispatchEvent(new Event('astyrz:signed-out'))
       }
     }
 
     // A 401 means the session is gone; the app redirects on this code.
-    if (res.status === 401) {
-      csrfToken = null
+    if ((res.status === 401 || code === 'ACCOUNT_RESTRICTED') && sentToken === csrfToken && path !== '/auth/login') {
+      setCsrfToken(null)
       window.dispatchEvent(new CustomEvent('astyrz:signed-out'))
     }
     throw new ApiFailure(
@@ -82,6 +92,13 @@ async function send<T>(path: string, init: RequestInit, allowRetry: boolean): Pr
       code,
       err?.message ?? `Request failed (${res.status})`,
       err?.details,
+    )
+  }
+  if (text.trim() && payload === null) {
+    throw new ApiFailure(
+      res.status,
+      'INVALID_RESPONSE',
+      'The API returned an invalid response.',
     )
   }
   return payload as T
@@ -96,7 +113,7 @@ function safeJson(text: string): unknown {
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>(path, { method: 'GET' }),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>(path, { method: 'GET', signal }),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
   put: <T>(path: string, body?: unknown) =>
@@ -159,6 +176,8 @@ export type Vm = {
   disk_gib: number
   ostemplate: string | null
   last_status_at: string | null
+  primary_ip?: string | null
+  uptime_secs?: number | null
   created_at: string
   /** Present only in an operator view: whose machine this is. */
   owner_email?: string

@@ -125,8 +125,7 @@ pub async fn record_health(pool: &PgPool, id: Uuid, h: NodeHealth<'_>) -> Result
                 memory_bytes = coalesce($5, memory_bytes),
                 storage_bytes = coalesce($6, storage_bytes),
                 storage_used_bytes = coalesce($7, storage_used_bytes),
-                last_seen_at = case when $2 = 'online' then now() else last_seen_at end,
-                updated_at = now()
+                last_seen_at = case when $2 = 'online' then now() else last_seen_at end
          where id = $1",
     )
     .bind(id)
@@ -182,16 +181,19 @@ pub async fn upsert_template(
     os_type: &str,
     arch: &str,
     version: Option<&str>,
+    notes: Option<&str>,
 ) -> Result<OsTemplate, StoreError> {
     Ok(sqlx::query_as::<_, OsTemplate>(
         "insert into os_templates (slug, name, family, pve_vmid, node_id, requires_cloudinit,
-                                  min_disk_gib, is_active, sort_order, os_type, arch, version)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                                   min_disk_gib, is_active, sort_order, os_type, arch, version, notes)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          on conflict (slug) do update
             set name = excluded.name, family = excluded.family, pve_vmid = excluded.pve_vmid,
                 node_id = excluded.node_id, requires_cloudinit = excluded.requires_cloudinit,
                 min_disk_gib = excluded.min_disk_gib, is_active = excluded.is_active,
-                sort_order = excluded.sort_order
+                sort_order = excluded.sort_order, os_type = excluded.os_type,
+                arch = excluded.arch, version = excluded.version,
+                notes = coalesce(excluded.notes, os_templates.notes)
          returning id, slug, name, family, pve_vmid, node_id, requires_cloudinit, min_disk_gib,
                    is_active, sort_order, notes, os_type, arch, version",
     )
@@ -207,6 +209,7 @@ pub async fn upsert_template(
     .bind(os_type)
     .bind(arch)
     .bind(version)
+    .bind(notes)
     .fetch_one(pool)
     .await?)
 }
