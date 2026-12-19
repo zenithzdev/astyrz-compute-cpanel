@@ -275,7 +275,6 @@ pub struct CallbackQuery {
     pub code: Option<String>,
     pub state: Option<String>,
     pub error: Option<String>,
-    pub error_description: Option<String>,
 }
 
 pub async fn callback(
@@ -1085,7 +1084,14 @@ pub async fn admin_ws(
     if admin.0.require(Permission::AuditRead).is_err() {
         return ApiError::forbidden().into_response();
     }
-    ws.on_upgrade(move |socket| ws_loop(state, query.guild_id, socket))
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| async move {
+            admin
+                .0
+                .supervise(&state, None, ws_loop(state.clone(), query.guild_id, socket))
+                .await;
+        })
 }
 
 async fn ws_loop(state: AppState, guild_id: Option<String>, socket: WebSocket) {
@@ -1098,7 +1104,13 @@ async fn ws_loop(state: AppState, guild_id: Option<String>, socket: WebSocket) {
             _ = ticker.tick() => {
                 let frame = match recovery::overview(state.db.pool(), guild_id.as_deref()).await {
                     Ok(overview) => json!({ "type": "discord.recovery", "data": overview }),
-                    Err(e) => json!({ "type": "error", "message": "could not build the recovery overview", "detail": e.to_string() }),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not build the Discord recovery overview");
+                        json!({
+                            "type": "error",
+                            "message": "The recovery overview is temporarily unavailable."
+                        })
+                    }
                 };
                 if tx.send(Message::Text(frame.to_string().into())).await.is_err() {
                     break;
@@ -1143,11 +1155,10 @@ mod tests {
 
     async fn test_state(with_discord: bool) -> Option<(AppState, uuid::Uuid)> {
         let url = std::env::var("TEST_DATABASE_URL").ok()?;
-        assert!(
-            url.contains("test"),
-            "refusing to truncate a non-test database"
-        );
         let db = Db::connect(&url, 4).await.unwrap();
+        db.assert_test_database()
+            .await
+            .expect("test database guard");
         db.migrate().await.unwrap();
         sqlx::query(
             "truncate discord_audit_logs, discord_recovery_jobs, discord_guild_consents,
@@ -1223,6 +1234,7 @@ mod tests {
                 session_id: None,
             },
             session: None,
+            token_id: None,
         }
     }
 
@@ -1304,7 +1316,6 @@ mod tests {
                 code: Some("code".into()),
                 state: Some("unknown-state".into()),
                 error: None,
-                error_description: None,
             }),
         )
         .await;

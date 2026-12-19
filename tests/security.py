@@ -1,7 +1,16 @@
-import json, urllib.request, urllib.error, http.cookiejar
+import json, os, urllib.request, urllib.error, http.cookiejar
 BASE='http://127.0.0.1:8090/api/v1'
-PW_A='XL9H-R7zA443OKsnTWCZp1ihQBwezKQo8PTCsNT5lVg-mQhYANnVQnABI-G6dv7mFXMd16vEnKwD2SF5IHC0Bfc'
-PW_R='ajZ9HQ7viXpDQCOS72IqeWT0PkuuHyshd6kn99c2GU8-iSRaNFhTMERQ1K8s_DFrYV_cP_AWVaIc_6FdIQGmYpY'
+
+def required(name):
+    value = os.environ.get(name)
+    if not value:
+        raise SystemExit(f'missing required test secret: {name}')
+    return value
+
+EMAIL_A = required('SECURITY_USER_A_EMAIL')
+PW_A = required('SECURITY_USER_A_PASSWORD')
+EMAIL_R = required('SECURITY_USER_R_EMAIL')
+PW_R = required('SECURITY_USER_R_PASSWORD')
 
 def session(email, pw):
     jar=http.cookiejar.CookieJar(); op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
@@ -17,11 +26,11 @@ def session(email, pw):
         except urllib.error.HTTPError as e: return e.code, e.read().decode()
     return call
 
-A = session('prathamsingla12233@gmail.com', PW_A)
-R = session('rivernode69@gmail.com', PW_R)
+A = session(EMAIL_A, PW_A)
+R = session(EMAIL_R, PW_R)
 st,b = A('GET','/vms'); pvm=json.loads(b)['vms'][0]
 st,b = R('GET','/vms'); rvm=json.loads(b)['vms'][0]
-print('pratham vm:', pvm['name'], '| rivernode vm:', rvm['name'])
+print('user A vm:', pvm['name'], '| user R vm:', rvm['name'])
 
 print('\n== cross-tenant isolation (foreign resources must 404) ==')
 for label, path, m in [
@@ -48,7 +57,7 @@ print('  mutation without token ->', st, b[:60])
 
 print('\n== login with a revoked cookie must still work ==')
 st,_ = A('POST','/auth/logout'); print('  logout ->', st)
-st,_ = A('POST','/auth/login',{'email':'prathamsingla12233@gmail.com','password':PW_A},csrf=False)
+st,_ = A('POST','/auth/login',{'email':EMAIL_A,'password':PW_A},csrf=False)
 print('  re-login with dead cookie ->', st, '(200 required)')
 
 print('\n== session revocation ==')

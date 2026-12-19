@@ -80,7 +80,10 @@ pub async fn credentials(
     let agent = guest_ops::reachable(&pve, &node_name(&vm)?, vm.vmid as u32).await;
     Ok(Json(json!({
         "credential": meta,
-        "guest_agent": { "reachable": agent.is_ok(), "error": agent.err() },
+        "guest_agent": {
+            "reachable": agent.is_ok(),
+            "error": agent.err().map(|_| "The guest agent is not reachable."),
+        },
     })))
 }
 
@@ -89,9 +92,9 @@ pub async fn reveal_credential(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    auth.require(Permission::VmRead)?;
+    auth.require(Permission::VmCredentials)?;
     let vm = load(&state, &auth, id).await?;
-    let sealed = store::credential_sealed(state.db.pool(), vm.id)
+    let sealed = store::credential_sealed(state.db.pool(), &vm)
         .await?
         .ok_or_else(|| {
             ApiError::new(
@@ -120,6 +123,7 @@ pub async fn rotate_credential(
     Json(body): Json<RotateBody>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmPower)?;
+    auth.require(Permission::VmCredentials)?;
     let vm = load(&state, &auth, id).await?;
     let password = match body.password {
         Some(p) => {
@@ -129,17 +133,7 @@ pub async fn rotate_credential(
         None => astyrz_auth::token::generate_password(24),
     };
 
-    let pve = provider(&state, &vm).await?;
-    let outcome =
-        guest_ops::change_root_password(&pve, &node_name(&vm)?, vm.vmid as u32, &password)
-            .await
-            .map_err(|e| ApiError::new(StatusCode::CONFLICT, "GUEST_AGENT_FAILED", e))?;
-
-    let sealed = state
-        .secrets
-        .seal(password.as_bytes())
-        .map_err(|e| ApiError::internal("credential seal", e))?;
-    store::set_credential(state.db.pool(), vm.id, "root", Some(&sealed), "manual").await?;
+    let outcome = change_password(&state, &auth, &vm, &password).await?;
     audit(
         &state,
         &auth,
@@ -168,9 +162,11 @@ pub async fn os_hostname(
     let pve = provider(&state, &vm).await?;
     match guest_ops::read_state(&pve, &node_name(&vm)?, vm.vmid as u32).await {
         Ok(s) => Ok(Json(json!({ "current": s, "display_name": vm.name }))),
-        Err(e) => Ok(Json(
-            json!({ "current": null, "error": e, "display_name": vm.name }),
-        )),
+        Err(_) => Ok(Json(json!({
+            "current": null,
+            "error": "The guest agent could not read the hostname or DNS state.",
+            "display_name": vm.name
+        }))),
     }
 }
 
@@ -193,7 +189,13 @@ pub async fn set_os_hostname(
     let pve = provider(&state, &vm).await?;
     let outcome = guest_ops::set_hostname(&pve, &node_name(&vm)?, vm.vmid as u32, &hostname)
         .await
-        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "GUEST_AGENT_FAILED", e))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "GUEST_AGENT_FAILED",
+                "The guest agent could not confirm the hostname change.",
+            )
+        })?;
     vm_store::set_hostname(state.db.pool(), vm.id, &hostname).await?;
     audit(
         &state,
@@ -285,10 +287,13 @@ pub async fn dns_set(
                 json!({ "ok": true, "applied": true, "detail": o.detail }),
             ))
         }
-        Err(e) => {
+        Err(_) => {
             // Saved but not applied: the response says exactly that.
-            store::dns_mark_applied(state.db.pool(), vm.id, Some(&e)).await?;
-            Ok(Json(json!({ "ok": true, "applied": false, "error": e })))
+            let message = "The guest agent did not confirm the DNS change.";
+            store::dns_mark_applied(state.db.pool(), vm.id, Some(message)).await?;
+            Ok(Json(
+                json!({ "ok": true, "applied": false, "error": message }),
+            ))
         }
     }
 }
@@ -300,7 +305,7 @@ pub async fn ssh_keys(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    auth.require(Permission::VmRead)?;
+    auth.require(Permission::SshKeyManage)?;
     let _vm = load(&state, &auth, id).await?;
     let keys = user_store::list_ssh_keys(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({ "keys": keys })))
@@ -312,6 +317,7 @@ pub async fn apply_ssh_keys(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmPower)?;
+    auth.require(Permission::SshKeyManage)?;
     let vm = load(&state, &auth, id).await?;
     let keys = user_store::list_ssh_keys(state.db.pool(), auth.id()).await?;
     if keys.is_empty() {
@@ -324,7 +330,13 @@ pub async fn apply_ssh_keys(
     let pve = provider(&state, &vm).await?;
     let outcome = guest_ops::apply_ssh_keys(&pve, &node_name(&vm)?, vm.vmid as u32, &material)
         .await
-        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "GUEST_AGENT_FAILED", e))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "GUEST_AGENT_FAILED",
+                "The guest agent could not confirm the SSH-key change.",
+            )
+        })?;
     audit(
         &state,
         &auth,
@@ -354,7 +366,7 @@ pub async fn firewall(
     Ok(Json(json!({
         "rules": stored,
         "options": options.as_ref().ok().cloned(),
-        "options_error": options.err().map(|e| e.to_string()),
+        "options_error": options.err().map(|e| e.public_message()),
     })))
 }
 
@@ -410,17 +422,15 @@ pub async fn add_rule(
             }
         }
     }
-    for (field, val) in [("dport", &body.dport)] {
-        if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) {
-            let ok = v
-                .split(':')
-                .all(|p| p.parse::<u16>().map(|n| n > 0).unwrap_or(false));
-            if !ok {
-                return Err(ApiError::validation_one(
-                    field,
-                    "Use a port or range such as 22 or 8000:8100",
-                ));
-            }
+    if let Some(v) = body.dport.as_deref().filter(|s| !s.is_empty()) {
+        let ok = v
+            .split(':')
+            .all(|p| p.parse::<u16>().map(|n| n > 0).unwrap_or(false));
+        if !ok {
+            return Err(ApiError::validation_one(
+                "dport",
+                "Use a port or range such as 22 or 8000:8100",
+            ));
         }
     }
 
@@ -447,7 +457,7 @@ pub async fn add_rule(
     let created = pve
         .add_firewall_rule(&node, vm.vmid as u32, &form)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+        .map_err(ApiError::from)?;
     let pos = created.get("pos").and_then(Value::as_i64).map(|p| p as i32);
 
     let rule = store::firewall_add(
@@ -495,7 +505,7 @@ pub async fn delete_rule(
             .delete_firewall_rule(&node_name(&vm)?, vm.vmid as u32, p as i64)
             .await
         {
-            pve_error = Some(e.to_string());
+            pve_error = Some(e.public_message().to_string());
         }
     }
     audit(
@@ -541,7 +551,7 @@ pub async fn set_firewall_options(
     let pve = provider(&state, &vm).await?;
     pve.set_firewall_options(&node_name(&vm)?, vm.vmid as u32, &form)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+        .map_err(ApiError::from)?;
     audit(
         &state,
         &auth,
@@ -590,7 +600,7 @@ pub async fn mount_iso(
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmPower)?;
     let vm = load(&state, &auth, id).await?;
-    if !store::iso_is_allowed(state.db.pool(), &body.volid).await? {
+    if !store::iso_is_allowed(state.db.pool(), &node_name(&vm)?, &body.volid).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "ISO_NOT_ALLOWED",
@@ -605,7 +615,7 @@ pub async fn mount_iso(
         &[("ide2", format!("{},media=cdrom", body.volid))],
     )
     .await
-    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+    .map_err(ApiError::from)?;
     audit(
         &state,
         &auth,
@@ -627,7 +637,7 @@ pub async fn unmount_iso(
     let pve = provider(&state, &vm).await?;
     pve.unset_guest_config(&node_name(&vm)?, vm.vmid as u32, "ide2")
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+        .map_err(ApiError::from)?;
     audit(&state, &auth, "vm.iso_unmounted", &vm, json!({})).await;
     Ok(Json(json!({ "ok": true })))
 }
@@ -674,7 +684,7 @@ pub async fn rescue_enable(
                 "No rescue image is approved for this node yet.",
             )
         })?;
-    if !store::iso_is_allowed(state.db.pool(), &iso).await? {
+    if !store::iso_is_allowed(state.db.pool(), &node, &iso).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "ISO_NOT_ALLOWED",
@@ -691,7 +701,7 @@ pub async fn rescue_enable(
         ],
     )
     .await
-    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+    .map_err(ApiError::from)?;
     store::rescue_set(state.db.pool(), vm.id, true, Some(&iso), None).await?;
     audit(
         &state,
@@ -720,7 +730,7 @@ pub async fn rescue_disable(
         &[("boot", "order=scsi0".to_string())],
     )
     .await
-    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "PVE_REJECTED", e.to_string()))?;
+    .map_err(ApiError::from)?;
     store::rescue_set(state.db.pool(), vm.id, false, None, None).await?;
     audit(&state, &auth, "vm.rescue_disabled", &vm, json!({})).await;
     Ok(Json(json!({ "ok": true })))
@@ -735,8 +745,10 @@ pub async fn schedules(
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmRead)?;
     let vm = load(&state, &auth, id).await?;
+    let (power, backup) = crate::automation::schedule_flags();
     Ok(Json(
-        json!({ "schedules": store::schedules_list(state.db.pool(), vm.id).await? }),
+        json!({ "schedules": store::schedules_list(state.db.pool(), vm.id).await?,
+            "execution":{"power":power,"backup":backup} }),
     ))
 }
 
@@ -763,6 +775,15 @@ pub async fn create_schedule(
             "Use reboot, shutdown, start or backup",
         ));
     }
+    if kind == "backup" {
+        auth.require(Permission::VmBackup)?;
+    }
+    if body.weekday.is_some_and(|day| !(0..=6).contains(&day)) {
+        return Err(ApiError::validation_one(
+            "weekday",
+            "Choose a weekday between 0 and 6.",
+        ));
+    }
     let t = body.time_of_day.trim();
     let ok = t
         .split_once(':')
@@ -771,7 +792,11 @@ pub async fn create_schedule(
                 && m.parse::<u8>().map(|m| m < 60).unwrap_or(false)
         })
         .unwrap_or(false);
-    if !ok {
+    if !ok
+        || t.len() != 5
+        || t.as_bytes()[2] != b':'
+        || !t.bytes().all(|c| c.is_ascii_digit() || c == b':')
+    {
         return Err(ApiError::validation_one(
             "time_of_day",
             "Use HH:MM in 24-hour time",
@@ -786,9 +811,22 @@ pub async fn create_schedule(
         ));
     }
     let tz = body.timezone.as_deref().unwrap_or("UTC");
+    if tz.len() > 100
+        || !sqlx::query_scalar::<_, bool>(
+            "select exists(select from pg_timezone_names where name=$1)",
+        )
+        .bind(tz)
+        .fetch_one(state.db.pool())
+        .await?
+    {
+        return Err(ApiError::validation_one(
+            "timezone",
+            "Use a valid time zone, such as Europe/Paris.",
+        ));
+    }
     let sched = store::schedule_create(
         state.db.pool(),
-        vm.id,
+        &vm,
         &kind,
         t,
         body.weekday,
@@ -820,7 +858,8 @@ pub async fn toggle_schedule(
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmPower)?;
     let vm = load(&state, &auth, id).await?;
-    if !store::schedule_toggle(state.db.pool(), vm.id, sid, body.enabled).await? {
+    check_schedule_scope(&state, &auth, &vm, sid).await?;
+    if !store::schedule_toggle(state.db.pool(), &vm, sid, body.enabled, auth.id()).await? {
         return Err(ApiError::not_found());
     }
     Ok(Json(json!({ "ok": true })))
@@ -833,10 +872,31 @@ pub async fn delete_schedule(
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmPower)?;
     let vm = load(&state, &auth, id).await?;
-    if !store::schedule_delete(state.db.pool(), vm.id, sid).await? {
+    check_schedule_scope(&state, &auth, &vm, sid).await?;
+    if !store::schedule_delete(state.db.pool(), &vm, sid).await? {
         return Err(ApiError::not_found());
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn check_schedule_scope(
+    state: &AppState,
+    auth: &AuthUser,
+    vm: &Vm,
+    id: Uuid,
+) -> ApiResult<()> {
+    if !auth.principal.can(Permission::VmBackup)
+        && sqlx::query_scalar::<_, bool>(
+            "select exists(select from vm_schedules where id=$1 and vm_id=$2 and kind='backup')",
+        )
+        .bind(id)
+        .bind(vm.id)
+        .fetch_one(state.db.pool())
+        .await?
+    {
+        auth.require(Permission::VmBackup)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- cancellation request
@@ -852,18 +912,15 @@ pub async fn request_cancellation(
     Path(id): Path<Uuid>,
     Json(body): Json<CancelBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    auth.require(Permission::VmRead)?;
+    auth.require(Permission::AccountWrite)?;
     let vm = load(&state, &auth, id).await?;
-    let existing =
-        astyrz_store::billing::list_requests(state.db.pool(), vm.customer_id, None, 100).await?;
-    if existing
-        .iter()
-        .any(|r| r.kind == "cancel" && r.status == "pending")
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "REQUEST_EXISTS",
-            "A cancellation request for this server is already pending.",
+    if vm.customer_id != Some(auth.id()) {
+        auth.require(Permission::CustomerAdmin)?;
+    }
+    if body.reason.as_ref().is_some_and(|r| r.len() > 4000) {
+        return Err(ApiError::validation_one(
+            "reason",
+            "Keep the reason under 4,000 bytes.",
         ));
     }
     let customer_id = vm.customer_id.ok_or_else(|| {
@@ -894,16 +951,15 @@ pub struct AllowBody {
 }
 
 fn valid_cidr(v: &str) -> bool {
-    if v.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    match v.split_once('/') {
-        Some((a, p)) => {
-            a.parse::<std::net::IpAddr>().is_ok()
-                && p.parse::<u8>().map(|n| n <= 32 || n <= 128).unwrap_or(false)
-        }
-        None => false,
-    }
+    let (address, prefix) = v.split_once('/').map_or((v, None), |(a, p)| (a, Some(p)));
+    let Ok(ip) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    prefix.is_none_or(|p| {
+        p.bytes().all(|c| c.is_ascii_digit())
+            && p.parse::<u8>()
+                .is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
+    })
 }
 
 pub async fn list_allowlist(
@@ -917,8 +973,94 @@ pub async fn list_allowlist(
     Ok(Json(json!({ "entries": entries })))
 }
 
-/// Whitelisting is applied immediately inside the guest (nftables + fail2ban) and to the node's
-/// fail2ban, so a typo in a password can never lock the customer out again.
+/// A customer may change only the guest. Serialize updates with transfers and
+/// other operations, and report an unconfirmed guest update on either path.
+async fn change_allowlist(
+    state: &AppState,
+    auth: &AuthUser,
+    vm: &Vm,
+    remove: Option<Uuid>,
+    add: Option<&AllowBody>,
+) -> ApiResult<Value> {
+    use astyrz_store::{allowlist, operations};
+    let pve = provider(state, vm).await?;
+    let node = node_name(vm)?;
+    let (op, _) = operations::enqueue(
+        state.db.pool(),
+        operations::NewOperation {
+            kind: "vm.allowlist",
+            vm_id: Some(vm.id),
+            customer_id: vm.customer_id,
+            node_id: Some(vm.node_id),
+            actor_id: Some(auth.id()),
+            idempotency_key: None,
+            payload: json!({}),
+            timeout_secs: 300,
+        },
+    )
+    .await?;
+    let result: ApiResult<Value> = async {
+        let response = if let Some(body) = add {
+            let entry = allowlist::add(
+                state.db.pool(),
+                vm.id,
+                body.cidr.trim(),
+                body.note.as_deref(),
+                Some(auth.id()),
+            )
+            .await?;
+            audit(
+                state,
+                auth,
+                "vm.allowlist_add",
+                vm,
+                json!({ "entry_id": entry.id }),
+            )
+            .await;
+            json!({ "entry": entry })
+        } else {
+            let entry = remove.ok_or_else(ApiError::not_found)?;
+            if !allowlist::remove(state.db.pool(), vm.id, entry).await? {
+                return Err(ApiError::not_found());
+            }
+            audit(
+                state,
+                auth,
+                "vm.allowlist_remove",
+                vm,
+                json!({ "entry_id": entry }),
+            )
+            .await;
+            json!({ "ok": true })
+        };
+        let nets: Vec<_> = allowlist::list(state.db.pool(), vm.id)
+            .await?
+            .into_iter()
+            .map(|e| e.cidr)
+            .collect();
+        if !nets.iter().all(|n| valid_cidr(n))
+            || guest_ops::sync_allowlist(&pve, &node, vm.vmid as u32, &nets)
+                .await
+                .is_err()
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "GUEST_SYNC_FAILED",
+                "Saved the list, but the guest did not confirm the change. Check the guest before relying on it.",
+            ));
+        }
+        Ok(response)
+    }
+    .await;
+    match &result {
+        Ok(_) => operations::succeed(state.db.pool(), op.id, None).await?,
+        Err(e) => {
+            operations::fail(state.db.pool(), op.id, e.code, &e.message, false).await?;
+        }
+    }
+    result
+}
+
 pub async fn add_allowlist(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -929,46 +1071,24 @@ pub async fn add_allowlist(
     let vm = load(&state, &auth, id).await?;
     let cidr = body.cidr.trim().to_string();
     if !valid_cidr(&cidr) {
-        return Err(ApiError::validation_one("cidr", "Use an IP or CIDR such as 203.0.113.7"));
+        return Err(ApiError::validation_one(
+            "cidr",
+            "Use an IP or CIDR such as 203.0.113.7",
+        ));
     }
 
-    let pve = provider(&state, &vm).await?;
-    let node = node_name(&vm)?;
-
-    let entry =
-        astyrz_store::allowlist::add(state.db.pool(), vm.id, &cidr, body.note.as_deref(), Some(auth.id()))
-            .await?;
-
-    // Push the whole list so removals and additions always converge on one state.
-    let all = astyrz_store::allowlist::list(state.db.pool(), vm.id).await?;
-    let nets: Vec<String> = all.into_iter().map(|e| e.cidr).collect();
-    let applied = crate::guest_ops::sync_allowlist(pve.as_ref(), &node, vm.vmid as u32, &nets)
-        .await
-        .map_err(|e| ApiError::internal("apply allowlist", e))?;
-    let _ = applied;
-
-    // Awaited, not spawned: a silent failure here is exactly what leaves the node banning the
-    // customer anyway, so it must surface in the response path and the logs.
-    if let Err(e) = crate::maintenance::sync_node_allowlist(state.db.pool(), vm.node_id).await {
-        tracing::warn!(error = %e, "could not sync the node allowlist");
+    if body
+        .note
+        .as_ref()
+        .is_some_and(|v| v.len() > 256 || v.chars().any(char::is_control))
+    {
+        return Err(ApiError::validation_one(
+            "note",
+            "Use a short, single-line label.",
+        ));
     }
-
-    let _ = astyrz_store::platform::audit(
-        state.db.pool(),
-        astyrz_store::platform::AuditEntry {
-            actor_id: Some(auth.id()),
-            actor_role: Some(auth.principal.role.as_str()),
-            action: "vm.allowlist_add",
-            target_type: Some("vm"),
-            target_id: Some(vm.id.to_string()),
-            ip: None,
-            request_id: None,
-            metadata: json!({ "cidr": cidr }),
-        },
-    )
-    .await;
-
-    Ok((StatusCode::CREATED, Json(json!({ "entry": entry }))))
+    let value = change_allowlist(&state, &auth, &vm, None, Some(&body)).await?;
+    Ok((StatusCode::CREATED, Json(value)))
 }
 
 pub async fn remove_allowlist(
@@ -978,24 +1098,9 @@ pub async fn remove_allowlist(
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmNetworkWrite)?;
     let vm = load(&state, &auth, id).await?;
-    if !astyrz_store::allowlist::remove(state.db.pool(), vm.id, entry_id).await? {
-        return Err(ApiError::not_found());
-    }
-
-    let pve = provider(&state, &vm).await?;
-    let node = node_name(&vm)?;
-    let nets: Vec<String> = astyrz_store::allowlist::list(state.db.pool(), vm.id)
-        .await?
-        .into_iter()
-        .map(|e| e.cidr)
-        .collect();
-    let _ = crate::guest_ops::sync_allowlist(pve.as_ref(), &node, vm.vmid as u32, &nets).await;
-
-    if let Err(e) = crate::maintenance::sync_node_allowlist(state.db.pool(), vm.node_id).await {
-        tracing::warn!(error = %e, "could not sync the node allowlist");
-    }
-
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(
+        change_allowlist(&state, &auth, &vm, Some(entry_id), None).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1013,40 +1118,17 @@ pub async fn set_credential(
     Json(body): Json<SetCredentialBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     auth.require(Permission::VmPower)?;
+    auth.require(Permission::VmCredentials)?;
     let vm = load(&state, &auth, id).await?;
-    let pve = provider(&state, &vm).await?;
-    let node = node_name(&vm)?;
-
-    let password = match body.password.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    let password = match body.password.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => {
-            if p.chars().count() < 8 {
-                return Err(ApiError::validation_one(
-                    "password",
-                    "Use at least 8 characters.",
-                ));
-            }
+            astyrz_core::validation::password(p).map_err(|e| ApiError::validation(vec![e]))?;
             p.to_string()
         }
         None => astyrz_auth::token::generate_password(20),
     };
 
-    crate::guest_ops::change_root_password(pve.as_ref(), &node, vm.vmid as u32, &password)
-        .await
-        .map_err(|e| ApiError::internal("set root password", e))?;
-
-    match state.secrets.seal(password.as_bytes()) {
-        Ok(sealed) => {
-            let _ = astyrz_store::vps_sections::set_credential(
-                state.db.pool(),
-                vm.id,
-                "root",
-                Some(&sealed),
-                "manual_reset",
-            )
-            .await;
-        }
-        Err(e) => tracing::error!(error = %e, "could not seal the new credential"),
-    }
+    change_password(&state, &auth, &vm, &password).await?;
 
     let _ = astyrz_store::platform::audit(
         state.db.pool(),
@@ -1063,5 +1145,52 @@ pub async fn set_credential(
     )
     .await;
 
-    Ok((StatusCode::OK, Json(json!({ "ok": true, "username": "root", "password": password }))))
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "ok": true, "username": "root", "password": password })),
+    ))
+}
+
+async fn change_password(
+    state: &AppState,
+    auth: &AuthUser,
+    vm: &Vm,
+    password: &str,
+) -> ApiResult<guest_ops::GuestOutcome> {
+    use astyrz_store::operations;
+    let pve = provider(state, vm).await?;
+    let node = node_name(vm)?;
+    let sealed = state
+        .secrets
+        .seal(password.as_bytes())
+        .map_err(|e| ApiError::internal("credential seal", e))?;
+    let (op, _) = operations::enqueue(
+        state.db.pool(),
+        operations::NewOperation {
+            kind: "vm.credential",
+            vm_id: Some(vm.id),
+            node_id: Some(vm.node_id),
+            customer_id: vm.customer_id,
+            actor_id: Some(auth.id()),
+            idempotency_key: None,
+            payload: json!({}),
+            timeout_secs: 300,
+        },
+    )
+    .await?;
+    let outcome = match guest_ops::change_root_password(&pve, &node, vm.vmid as u32, password).await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let message = "The guest agent could not confirm the password change.";
+            operations::fail(state.db.pool(), op.id, "GUEST_AGENT_FAILED", message, false).await?;
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "GUEST_AGENT_FAILED",
+                message,
+            ));
+        }
+    };
+    store::finish_credential(state.db.pool(), vm, op.id, &sealed).await?;
+    Ok(outcome)
 }

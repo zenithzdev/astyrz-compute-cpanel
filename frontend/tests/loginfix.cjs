@@ -1,4 +1,7 @@
 const { chromium } = require('playwright')
+const EMAIL = process.env.E2E_EMAIL
+const PASSWORD = process.env.E2E_PASSWORD
+if (!EMAIL || !PASSWORD) throw new Error('E2E_EMAIL and E2E_PASSWORD are required')
 ;(async () => {
   const b = await chromium.launch()
   const ctx = await b.newContext()
@@ -9,8 +12,8 @@ const { chromium } = require('playwright')
   const api = []
   p.on('response', r => { if (r.url().includes('/auth/login')) api.push(r.status()) })
   await p.goto('http://127.0.0.1:8090/login', { waitUntil: 'domcontentloaded' })
-  await p.fill('input[type=email]', 'rivernode69@gmail.com')
-  await p.fill('input[type=password]', '7P2fTPt6J2g2mgfPwBjeF7nH-HaAi21OoWnMsjEi_Rg-VLCa9b3TElzVgdXPjSP76vJmyzKvbldm3c4tZM9k_vI')
+  await p.fill('input[type=email]', EMAIL)
+  await p.fill('input[type=password]', PASSWORD)
   await p.click('button[type=submit]')
   try {
     await p.waitForURL(u => !u.pathname.includes('login'), { timeout: 20000 })

@@ -1,0 +1,98 @@
+/* ASTYRZ Compute panel theme tokens — copy into the other panel.
+   Dark is the default; switch with <html data-theme="light">. */
+
+:root {
+  color-scheme: dark;
+
+  /* surfaces */
+  --c-canvas: 10 11 13;        /* #0A0B0D page background */
+  --c-side: 13 14 17;          /* #0D0E11 sidebar + top bar */
+  --c-panel: 19 20 24;         /* #131418 cards */
+  --c-raised: 26 28 33;        /* #1A1C21 inputs, inner chips */
+  --c-hover: 33 35 41;         /* #212329 hover */
+  --c-line: 35 37 44;          /* #23252C borders */
+  --c-line-strong: 54 57 66;   /* #363942 strong borders */
+
+  /* text */
+  --c-ink: 238 240 244;        /* #EEF0F4 primary text */
+  --c-muted: 178 182 192;      /* #B2B6C0 secondary text */
+  --c-dim: 142 147 158;        /* #8E939E captions */
+
+  /* brand accent — muted electric violet */
+  --c-accent: 148 130 242;     /* #9482F2 primary */
+  --c-accent-hi: 166 150 247;  /* #A696F7 hover */
+  --c-accent-ink: 194 183 250; /* #C2B7FA links/active text */
+  --c-accent-soft: 32 28 49;   /* #201C31 active nav soft fill */
+  --c-on-accent: 17 14 28;     /* #110E1C */
+
+  /* status */
+  --c-ok: 76 196 107;          /* #4CC46B */
+  --c-warn: 226 163 74;        /* #E2A34A */
+  --c-bad: 255 107 94;         /* #FF6B5E */
+
+  /* effects */
+  --wash: rgba(155, 123, 240, 0.10);
+  --shadow-card: 0 1px 2px 0 rgba(0, 0, 0, 0.5);
+  --shadow-lift: 0 3px 10px -2px rgba(0, 0, 0, 0.55);
+  --shadow-overlay: 0 18px 48px -12px rgba(0, 0, 0, 0.7);
+  --ring-outer: rgba(9, 9, 12, 0.9);
+  --scroll-thumb: #3a3a46;
+  --scroll-thumb-hover: #4a4a58;
+  --skeleton: #232330;
+  --skeleton-sheen: rgba(255, 255, 255, 0.06);
+  --selection-bg: rgba(155, 123, 240, 0.32);
+  --selection-ink: #ffffff;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --c-canvas: 249 249 250;      /* #F9F9FA */
+  --c-side: 252 252 253;        /* #FCFCFD */
+  --c-panel: 255 255 255;       /* #FFFFFF */
+  --c-raised: 244 245 247;      /* #F4F5F7 */
+  --c-hover: 238 239 242;       /* #EEEFF2 */
+  --c-line: 230 231 235;        /* #E6E7EB */
+  --c-line-strong: 210 212 219; /* #D2D4DB */
+
+  --c-ink: 23 24 28;            /* #17181C */
+  --c-muted: 82 86 96;          /* #525660 */
+  --c-dim: 112 117 128;         /* #707580 */
+
+  --c-accent: 126 90 226;       /* #7E5AE2 */
+  --c-accent-hi: 107 73 209;    /* #6B49D1 */
+  --c-accent-ink: 99 55 206;    /* #6337CE */
+  --c-accent-soft: 242 237 253; /* #F2EDFD */
+  --c-on-accent: 255 255 255;   /* #FFFFFF */
+
+  --c-ok: 24 122 51;            /* #187A33 */
+  --c-warn: 143 80 0;           /* #8F5000 */
+  --c-bad: 200 42 32;           /* #C82A20 */
+
+  --wash: rgba(126, 90, 226, 0.05);
+  --shadow-card: 0 1px 2px 0 rgba(23, 23, 27, 0.05);
+  --shadow-lift: 0 3px 10px -2px rgba(23, 23, 27, 0.1);
+  --shadow-overlay: 0 16px 44px -12px rgba(23, 23, 27, 0.28);
+  --ring-outer: rgba(255, 255, 255, 1);
+  --scroll-thumb: #c9cad1;
+  --scroll-thumb-hover: #b3b4bc;
+  --skeleton: #ececf0;
+  --skeleton-sheen: rgba(23, 23, 27, 0.06);
+  --selection-bg: rgba(126, 90, 226, 0.22);
+  --selection-ink: #17171b;
+}
+
+/* Panel recipe
+   body:            background rgb(var(--c-canvas)); color rgb(var(--c-ink)); font 14px
+   sidebar/topbar:  background rgb(var(--c-side)); border rgb(var(--c-line))
+   card:            background rgb(var(--c-panel)); border 1px rgb(var(--c-line));
+                    border-radius 12px; box-shadow var(--shadow-card)
+   input:           background rgb(var(--c-raised)); border 1px rgb(var(--c-line-strong));
+                    border-radius 8px; height 40px
+   active nav:      background rgb(var(--c-accent-soft)); color rgb(var(--c-accent-ink));
+                    left 2px bar rgb(var(--c-accent))
+   focus ring:      0 0 0 2px var(--ring-outer), 0 0 0 4px rgba(126, 90, 226, 0.55)
+   fonts:           Geist (sans), Geist Mono (numbers/code)
+   radius scale:    4 / 6 / 8 / 10 / 12 / 14 px
+   layout:          sidebar 220px, top bar 56px, content max-width 1360px
+*/

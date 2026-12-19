@@ -10,29 +10,50 @@ pub enum ProviderError {
     #[error("hypervisor authentication failed")]
     Unauthorized,
 
-    #[error("not found: {0}")]
+    #[error("The requested resource was not found on the hypervisor.")]
     NotFound(String),
 
-    #[error("the hypervisor rejected the request: {status} {message}")]
+    #[error("The hypervisor rejected the request (HTTP {status}).")]
     Api { status: u16, message: String },
 
-    #[error("could not reach the hypervisor: {0}")]
+    #[error("Could not reach the hypervisor.")]
     Transport(String),
 
     #[error("the hypervisor did not answer within {0:?}")]
     Timeout(std::time::Duration),
 
-    #[error("unexpected response from the hypervisor: {0}")]
+    #[error("Unexpected response from the hypervisor.")]
     Decode(String),
 
-    #[error("the VM is locked by another task ({0})")]
+    #[error("The VM is locked by another task.")]
     Locked(String),
 
-    #[error("the operation is not supported on this node: {0}")]
+    #[error("the operation is not supported on this node")]
     Unsupported(String),
 }
 
 impl ProviderError {
+    /// Message safe to return to an operator or store in an operation result.
+    ///
+    /// Provider response bodies and parsing details can contain guest names, request data or
+    /// implementation details. Keep those values available to the provider for classification,
+    /// but never let them cross the API boundary.
+    pub fn public_message(&self) -> &'static str {
+        match self {
+            ProviderError::Unauthorized => "The panel could not authenticate with the hypervisor.",
+            ProviderError::NotFound(_) => "The requested resource was not found on the hypervisor.",
+            ProviderError::Api { status, .. } if *status == 403 => {
+                "The hypervisor denied this request."
+            }
+            ProviderError::Api { .. } => "The hypervisor rejected the request.",
+            ProviderError::Transport(_) => "The hypervisor could not be reached.",
+            ProviderError::Timeout(_) => "The hypervisor did not respond in time.",
+            ProviderError::Decode(_) => "The hypervisor returned an invalid response.",
+            ProviderError::Locked(_) => "The server is locked by another task.",
+            ProviderError::Unsupported(_) => "That operation is not supported on this node.",
+        }
+    }
+
     /// Safe to retry without changing the outcome (network blip, 5xx, timeout).
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -79,5 +100,18 @@ impl ProviderError {
             ProviderError::Locked(_) => "VM_LOCKED",
             ProviderError::Unsupported(_) => "UNSUPPORTED",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProviderError;
+
+    #[test]
+    fn unsupported_details_are_not_in_display_or_public_message() {
+        let secret = "provider detail with token";
+        let error = ProviderError::Unsupported(secret.into());
+        assert!(!error.to_string().contains(secret));
+        assert!(!error.public_message().contains(secret));
     }
 }

@@ -66,6 +66,7 @@ impl PveClient {
         .map_err(|e| ProviderError::Decode(format!("invalid API URL: {e}")))?;
 
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(!tls_verify)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -180,8 +181,7 @@ impl PveClient {
                 message: extract_message(&body),
             });
         }
-        serde_json::from_str::<Envelope<T>>(&body)
-            .map_err(|e| ProviderError::Decode(format!("{e}: {}", truncate(&body, 300))))
+        serde_json::from_str::<Envelope<T>>(&body).map_err(|e| ProviderError::Decode(e.to_string()))
     }
 
     /// POST that returns a task UPID (`data` is the UPID string).
@@ -744,7 +744,10 @@ impl Hypervisor for PveClient {
             .and_then(Value::as_str)
             .unwrap_or("root@pam")
             .to_string();
-        let password = data.get("password").and_then(Value::as_str).map(str::to_string);
+        let password = data
+            .get("password")
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
         let websocket_path = format!(
             "api2/json/nodes/{node}/qemu/{vmid}/vncwebsocket?port={port}&vncticket={}",
@@ -1017,6 +1020,32 @@ impl PveClient {
         .map(|_| ())
     }
 
+    pub async fn agent_chpasswd(
+        &self,
+        node: &str,
+        vmid: u32,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<AgentExecResult, ProviderError> {
+        if password.chars().any(char::is_control) {
+            return Err(ProviderError::Unsupported("Invalid password format".into()));
+        }
+        let started = self
+            .post(
+                &format!("/nodes/{node}/qemu/{vmid}/agent/exec"),
+                &[
+                    ("command", "/usr/sbin/chpasswd".into()),
+                    ("input-data", format!("root:{password}\n")),
+                ],
+            )
+            .await?;
+        let pid = started
+            .get("pid")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ProviderError::Decode("guest agent returned no pid".into()))?;
+        self.agent_exec_wait(node, vmid, pid, timeout).await
+    }
+
     /// Generic config write (`POST /config`), used for boot order, ISO mounting and rescue.
     pub async fn set_guest_config(
         &self,
@@ -1042,7 +1071,12 @@ impl PveClient {
         // when the agent itself answers, so interfaces are read through the guest agent's
         // proven exec path instead: `ip -j addr` first, plain `ip addr` as fallback.
         let json_out = self
-            .agent_shell(node, vmid, "ip -j addr show 2>/dev/null", SHORT_AGENT_TIMEOUT)
+            .agent_shell(
+                node,
+                vmid,
+                "ip -j addr show 2>/dev/null",
+                SHORT_AGENT_TIMEOUT,
+            )
             .await;
         if let Ok(r) = json_out {
             if r.exit_code == 0 {
@@ -1052,7 +1086,12 @@ impl PveClient {
             }
         }
         let text = self
-            .agent_shell(node, vmid, "ip -o addr show 2>/dev/null", SHORT_AGENT_TIMEOUT)
+            .agent_shell(
+                node,
+                vmid,
+                "ip -o addr show 2>/dev/null",
+                SHORT_AGENT_TIMEOUT,
+            )
             .await?;
         if text.exit_code != 0 {
             return Err(ProviderError::Api {
@@ -1200,10 +1239,7 @@ fn parse_ip_json(list: &[Value]) -> Vec<AgentInterface> {
             addresses.push(AgentAddress {
                 address: local.to_string(),
                 family,
-                prefix: a
-                    .get("prefixlen")
-                    .and_then(Value::as_u64)
-                    .map(|p| p as i16),
+                prefix: a.get("prefixlen").and_then(Value::as_u64).map(|p| p as i16),
             });
         }
         if !addresses.is_empty() {

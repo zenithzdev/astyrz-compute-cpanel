@@ -26,6 +26,7 @@ type Job = {
   lease_expires_at: string | null
   last_error: string | null
   result: Record<string, unknown> | null
+  payload: { schedule_id?: string }
   created_at: string
   finished_at: string | null
 }
@@ -172,6 +173,8 @@ export function AutomationTab() {
                       </Button>
                     )}
                     {(j.status === 'failed' || j.status === 'cancelled') && (
+                      j.kind === 'provision.cleanup' || j.payload?.schedule_id ?
+                      <span className="text-[12px] text-muted">Review before rescheduling</span> :
                       <Button size="sm" variant="ghost" loading={busy === j.id} onClick={() => void act(j.id, 'retry')}>
                         <RotateCcw size={12} /> Retry
                       </Button>
@@ -179,10 +182,10 @@ export function AutomationTab() {
                   </div>
                 </div>
                 {j.last_error && (
-                  <p className="font-mono text-[11px] leading-relaxed text-bad/90">{j.last_error}</p>
+                  <p className="break-words font-mono text-[11px] leading-relaxed text-bad/90">{j.last_error}</p>
                 )}
                 {j.result && (
-                  <p className="font-mono text-[11px] leading-relaxed text-dim">
+                  <p className="break-all font-mono text-[11px] leading-relaxed text-dim">
                     {JSON.stringify(j.result)}
                   </p>
                 )}

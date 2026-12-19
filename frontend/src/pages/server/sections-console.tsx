@@ -133,7 +133,7 @@ export function ConsoleSection() {
             <a
               href={`/servers/${detail.vm.id}/console?popout=1`}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex max-sm:hidden"
             >
               <Button size="sm" variant="ghost" title="Open the console in its own tab">

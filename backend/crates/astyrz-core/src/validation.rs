@@ -73,7 +73,9 @@ pub fn email(raw: &str) -> Result<String, ValidationError> {
             "That email address is not valid",
         ));
     }
-    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';'))
+    {
         return Err(ValidationError::new(
             "email",
             "That email address is not valid",
@@ -153,7 +155,7 @@ pub fn ssh_public_key(raw: &str) -> Result<String, ValidationError> {
         "sk-ssh-ed25519@openssh.com",
     ];
     let line = raw.trim();
-    if line.contains('\n') {
+    if line.len() > 9216 || line.chars().any(|c| c.is_control() && c != '\t') {
         return Err(ValidationError::new(
             "public_key",
             "Provide exactly one key",
@@ -192,7 +194,7 @@ pub const MAX_PAGE_LIMIT: u32 = 100;
 
 pub fn pagination(limit: Option<u32>, offset: Option<u64>) -> (u32, u64) {
     let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
-    (limit, offset.unwrap_or(0))
+    (limit, offset.unwrap_or(0).min(i64::MAX as u64))
 }
 
 #[cfg(test)]

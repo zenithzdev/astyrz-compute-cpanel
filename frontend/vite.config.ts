@@ -22,6 +22,11 @@ export default defineConfig({
   ],
   // noVNC uses top-level await, so the bundle target has to be ES2022 or newer.
   esbuild: { target: 'es2022' },
+  // Vite's dependency scanner has its own esbuild target; keep it aligned with the production
+  // transform so `npm run dev` can pre-bundle noVNC as well.
+  optimizeDeps: {
+    esbuildOptions: { target: 'es2022' },
+  },
   build: {
     target: 'es2022',
     outDir: 'dist',
@@ -32,12 +37,10 @@ export default defineConfig({
         // recharts is only used on the monitoring charts: give it its own chunk so
         // app-logic releases do not invalidate the (large) chart code cache.
         manualChunks(id: string) {
-          if (id.includes('node_modules/recharts') || id.includes('node_modules/d3-')) {
-            return 'charts'
-          }
-          if (id.includes('node_modules/framer-motion')) {
-            return 'motion'
-          }
+          // Isolate the shared runtime first. Otherwise Rollup moves React into
+          // the charts chunk and the login screen must preload the entire library.
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'react'
+          if (id.includes('node_modules/recharts') || id.includes('node_modules/d3-')) return 'charts'
         },
       },
     },

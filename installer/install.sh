@@ -55,11 +55,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "${DOMAIN}" ]] || die "--domain is required (e.g. --domain panel.example.com)"
-[[ "${DOMAIN}" =~ ^[a-zA-Z0-9.-]+$ ]] || die "--domain must be a hostname"
+validate_hostname "${DOMAIN}" "domain"
+if [[ -n "${EMAIL}" ]]; then validate_email "${EMAIL}" "certificate email"; fi
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@${DOMAIN}}"
+validate_email "${ADMIN_EMAIL}" "administrator email"
 if [[ -z "${PUBLIC_URL}" ]]; then
   if [[ -n "${EMAIL}" ]]; then PUBLIC_URL="https://${DOMAIN}"; else PUBLIC_URL="http://${DOMAIN}"; fi
 fi
+validate_public_url "${PUBLIC_URL}"
+validate_port "${PORT}" "API port"
+validate_pg_identifier "${DB_NAME}" "database name"
+validate_pg_identifier "${DB_USER}" "database role"
 
 require_root
 detect_os
@@ -88,8 +94,8 @@ install -d -m 0750 -o root        -g "${APP_GROUP}" "${CONFIG_DIR}"
 install -d -m 0750 -o "${APP_USER}" -g "${APP_GROUP}" "${LOG_DIR}"
 install -d -m 0700 -o root        -g root        "${BACKUP_DIR}"
 chmod 0750 "${CONFIG_DIR}"
-state_set INSTALL_ROOT "${APP_ROOT}" 2>/dev/null || true
-printf '%s\n' "$(instance_id)" > "${CONFIG_DIR}/instance-id" 2>/dev/null || true
+state_set INSTALL_ROOT "${APP_ROOT}"
+printf '%s\n' "$(instance_id)" > "${CONFIG_DIR}/instance-id"
 state_set INSTANCE_ID "$(cat "${CONFIG_DIR}/instance-id")"
 
 # ---------------------------------------------------------------- packages
@@ -119,6 +125,8 @@ if [[ ! -f "${CONFIG_DIR}/db.pass" ]]; then
   ok "generated database password"
 fi
 DB_PASS="$(cat "${CONFIG_DIR}/db.pass")"
+[[ "${DB_PASS}" =~ ^[A-Fa-f0-9]{32,128}$ ]] ||
+  die "${CONFIG_DIR}/db.pass is not a valid installer-generated secret"
 
 if role_exists "${DB_USER}"; then
   psql_root "alter role ${DB_USER} with login password '${DB_PASS}'" >/dev/null
@@ -210,6 +218,8 @@ fi
 # configure.sh re-reads state; PORT/DB come from there.
 state_set PORT "${PORT}"
 bash "${HERE}/configure.sh" "${CONFIGURE_ARGS[@]}"
+CONFIGURED_PUBLIC_URL="$(state_get PUBLIC_URL)"
+PUBLIC_URL="${CONFIGURED_PUBLIC_URL:-${PUBLIC_URL}}"
 
 # ---------------------------------------------------------------- start + verify
 step "Starting ${APP_NAME}"
@@ -223,10 +233,9 @@ fi
 ok "API healthy, database reachable"
 
 if ! curl -fsS -m 5 "http://127.0.0.1:${PORT}/" | grep -qi '<div id="root"'; then
-  warn "frontend index did not look as expected — check ${WEB_DIR}"
-else
-  ok "frontend served"
+  die "frontend index was not served as expected — check ${WEB_DIR}"
 fi
+ok "frontend served"
 
 # ---------------------------------------------------------------- admin account
 step "Administrator account"

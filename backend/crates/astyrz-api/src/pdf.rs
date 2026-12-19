@@ -222,7 +222,7 @@ pub fn invoice_pdf(
     c.line(MARGIN, ty + 6.0, right);
     ty -= 8.0;
 
-    let mut total_row = |label: &str, value: i64, bold: bool, y: &mut f32, c: &mut Canvas| {
+    let total_row = |label: &str, value: i64, bold: bool, y: &mut f32, c: &mut Canvas| {
         c.text_right(MARGIN + 445.0, *y, 9.0, bold, label);
         c.text_right(right - 6.0, *y, 9.0, bold, &money(value, &invoice.currency));
         *y -= 16.0;

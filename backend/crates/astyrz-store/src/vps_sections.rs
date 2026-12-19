@@ -37,18 +37,24 @@ pub async fn credential_meta(
     )
 }
 
-pub async fn credential_sealed(pool: &PgPool, vm_id: Uuid) -> Result<Option<Vec<u8>>, StoreError> {
+pub async fn credential_sealed(
+    pool: &PgPool,
+    vm: &crate::Vm,
+) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(
-        sqlx::query_scalar("select password_enc from vm_credentials where vm_id = $1 and known")
-            .bind(vm_id)
+        sqlx::query_scalar("select c.password_enc from vm_credentials c join vms v on c.vm_id=v.id
+              where v.id=$1 and v.customer_id is not distinct from $2 and c.known and not exists(
+                select from operations o where o.vm_id=v.id and o.state in ('queued','running')
+                and o.kind in ('vm.credential','vm.reinstall','snapshot.rollback','backup.restore'))")
+            .bind(vm.id).bind(vm.customer_id)
             .fetch_optional(pool)
             .await?
             .flatten(),
     )
 }
 
-pub async fn set_credential(
-    pool: &PgPool,
+pub(crate) async fn set_credential<'a>(
+    pool: impl sqlx::PgExecutor<'a>,
     vm_id: Uuid,
     username: &str,
     sealed: Option<&[u8]>,
@@ -71,6 +77,30 @@ pub async fn set_credential(
     .bind(source)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Accept the secret only from the operation that still owns this VM. Neither the
+/// result nor the public operation payload carries the sealed or plaintext password.
+pub async fn finish_credential(
+    pool: &PgPool,
+    vm: &crate::Vm,
+    op: Uuid,
+    sealed: &[u8],
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    crate::vms::lock_owner(&mut tx, vm).await?;
+    let r=sqlx::query("update operations set state='succeeded',finished_at=now() where id=$1 and vm_id=$2
+        and customer_id is not distinct from $3 and kind='vm.credential' and state in ('queued','running')
+        and timeout_at>clock_timestamp()")
+        .bind(op).bind(vm.id).bind(vm.customer_id).execute(&mut *tx).await?;
+    if r.rows_affected() != 1 {
+        return Err(StoreError::Conflict(
+            "Credential update requires reconciliation.".into(),
+        ));
+    }
+    set_credential(&mut *tx, vm.id, "root", Some(sealed), "manual").await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -261,12 +291,14 @@ pub async fn iso_allow(
     .await?)
 }
 
-pub async fn iso_is_allowed(pool: &PgPool, volid: &str) -> Result<bool, StoreError> {
-    let found: Option<bool> =
-        sqlx::query_scalar("select enabled from allowed_isos where volid = $1 and enabled limit 1")
-            .bind(volid)
-            .fetch_optional(pool)
-            .await?;
+pub async fn iso_is_allowed(pool: &PgPool, node: &str, volid: &str) -> Result<bool, StoreError> {
+    let found: Option<bool> = sqlx::query_scalar(
+        "select enabled from allowed_isos where volid = $1 and node_name=$2 and enabled limit 1",
+    )
+    .bind(volid)
+    .bind(node)
+    .fetch_optional(pool)
+    .await?;
     Ok(found.unwrap_or(false))
 }
 
@@ -364,49 +396,74 @@ pub async fn schedules_list(pool: &PgPool, vm_id: Uuid) -> Result<Vec<VmSchedule
 
 pub async fn schedule_create(
     pool: &PgPool,
-    vm_id: Uuid,
+    vm: &crate::Vm,
     kind: &str,
     time_of_day: &str,
     weekday: Option<i16>,
     timezone: &str,
     created_by: Option<Uuid>,
 ) -> Result<VmSchedule, StoreError> {
-    Ok(sqlx::query_as::<_, VmSchedule>(
+    let mut tx = pool.begin().await?;
+    crate::vms::lock_owner(&mut tx, vm).await?;
+    if sqlx::query_scalar::<_, i64>("select count(*) from vm_schedules where vm_id=$1")
+        .bind(vm.id)
+        .fetch_one(&mut *tx)
+        .await?
+        >= 8
+    {
+        return Err(StoreError::Conflict(
+            "The server already has 8 schedules.".into(),
+        ));
+    }
+    let row = sqlx::query_as::<_, VmSchedule>(
         "insert into vm_schedules (vm_id, kind, time_of_day, weekday, timezone, created_by)
          values ($1, $2, $3, $4, $5, $6)
          returning id, vm_id, kind, time_of_day, weekday, timezone, enabled, last_run_at,
                    last_status, created_at",
     )
-    .bind(vm_id)
+    .bind(vm.id)
     .bind(kind)
     .bind(time_of_day)
     .bind(weekday)
     .bind(timezone)
     .bind(created_by)
-    .fetch_one(pool)
-    .await?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn schedule_toggle(
     pool: &PgPool,
-    vm_id: Uuid,
+    vm: &crate::Vm,
     id: Uuid,
     enabled: bool,
+    actor: Uuid,
 ) -> Result<bool, StoreError> {
-    let r = sqlx::query("update vm_schedules set enabled = $3 where id = $1 and vm_id = $2")
-        .bind(id)
-        .bind(vm_id)
-        .bind(enabled)
-        .execute(pool)
-        .await?;
+    let mut tx = pool.begin().await?;
+    crate::vms::lock_owner(&mut tx, vm).await?;
+    let r = sqlx::query(
+        "update vm_schedules set enabled=$3,created_by=case when $3 then $4 else created_by end
+        where id=$1 and vm_id=$2",
+    )
+    .bind(id)
+    .bind(vm.id)
+    .bind(enabled)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(r.rows_affected() > 0)
 }
 
-pub async fn schedule_delete(pool: &PgPool, vm_id: Uuid, id: Uuid) -> Result<bool, StoreError> {
+pub async fn schedule_delete(pool: &PgPool, vm: &crate::Vm, id: Uuid) -> Result<bool, StoreError> {
+    let mut tx = pool.begin().await?;
+    crate::vms::lock_owner(&mut tx, vm).await?;
     let r = sqlx::query("delete from vm_schedules where id = $1 and vm_id = $2")
         .bind(id)
-        .bind(vm_id)
-        .execute(pool)
+        .bind(vm.id)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(r.rows_affected() > 0)
 }

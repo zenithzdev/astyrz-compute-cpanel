@@ -17,8 +17,8 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use astyrz_auth::{generate_token, sign_console_ticket_with};
 use astyrz_auth::token::verify_console_ticket_with;
+use astyrz_auth::{generate_token, sign_console_ticket_with};
 use astyrz_core::rbac::Permission;
 use astyrz_proxmox::console::open_console_socket_path;
 use astyrz_proxmox::Hypervisor;
@@ -83,7 +83,6 @@ pub async fn mint_ticket(
                 expires_at: now + ttl,
                 vm_id: vm.id,
                 path: pve.websocket_path.clone(),
-                password: pve.password.clone(),
             },
         );
     }
@@ -144,11 +143,16 @@ pub async fn websocket(
 
     // The ticket is single-use: take the node session out of memory now.
     let Ok(parsed) = serde_json::from_slice::<ConsolePayload>(&payload) else {
-        return ApiError::new(StatusCode::FORBIDDEN, "TICKET_INVALID", "Malformed console ticket.")
-            .into_response();
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "TICKET_INVALID",
+            "Malformed console ticket.",
+        )
+        .into_response();
     };
     let pending = state.pending_consoles.lock().await.remove(&parsed.nonce);
-    let Some(pending) = pending.filter(|p| p.vm_id == id && p.expires_at >= chrono::Utc::now().timestamp())
+    let Some(pending) =
+        pending.filter(|p| p.vm_id == id && p.expires_at >= chrono::Utc::now().timestamp())
     else {
         return ApiError::new(
             StatusCode::FORBIDDEN,
@@ -158,39 +162,50 @@ pub async fn websocket(
         .into_response();
     };
 
-    ws.on_upgrade(move |socket| async move {
-        if let Err(e) = proxy(state, id, socket, pending).await {
-            tracing::warn!(vm = %id, error = %e, "console session ended");
-        }
-    })
+    ws.max_message_size(4 << 20)
+        .max_frame_size(4 << 20)
+        .on_upgrade(move |socket| async move {
+            auth.supervise(&state, Some(id), async {
+                if proxy(state.clone(), id, auth.tenant_filter(), socket, pending)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(vm = %id, "console connection failed");
+                }
+            })
+            .await;
+        })
 }
 
 async fn proxy(
     state: AppState,
     vm_id: Uuid,
+    owner: Option<Uuid>,
     socket: WebSocket,
     pending: PendingConsole,
 ) -> Result<(), String> {
-    let vm = store_vms::find_owned(state.db.pool(), vm_id, None)
+    let vm = store_vms::find_owned(state.db.pool(), vm_id, owner)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "vm disappeared".to_string())?;
-    let node = state.node_by_id(vm.node_id).await.map_err(|e| e.message)?;
-    let provider = state.provider_for(&node).await.map_err(|e| e.message)?;
+    let node = state
+        .node_by_id(vm.node_id)
+        .await
+        .map_err(|_| "The server node is unavailable.".to_string())?;
+    let provider = state
+        .provider_for(&node)
+        .await
+        .map_err(|_| "The hypervisor provider is unavailable.".to_string())?;
 
     let header = provider.auth_header_for_console();
 
     // One vncproxy session per browser console: the path and password were minted together
     // and the browser authenticated against this exact ticket, so re-minting here would
     // hand QEMU a different password than noVNC just sent.
-    let upstream = open_console_socket_path(
-        provider.host(),
-        &pending.path,
-        &header,
-        node.tls_verify,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let upstream =
+        open_console_socket_path(provider.host(), &pending.path, &header, node.tls_verify)
+            .await
+            .map_err(|e| e.to_string())?;
 
     tracing::info!(vm = %vm_id, vmid = vm.vmid, "console proxy established");
 

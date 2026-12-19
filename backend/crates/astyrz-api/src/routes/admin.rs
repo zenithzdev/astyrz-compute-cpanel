@@ -8,11 +8,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use astyrz_auth::{generate_token, hash_password, hash_token};
+use super::auth::hash_password;
+use astyrz_auth::{generate_token, hash_token};
 use astyrz_core::rbac::Permission;
 use astyrz_core::validation;
 use astyrz_proxmox::Hypervisor;
@@ -33,55 +35,63 @@ pub async fn overview(State(state): State<AppState>, admin: AdminUser) -> ApiRes
     let mut nodes = Vec::new();
     let mut capacity = json!({ "cores": 0, "mem_bytes": 0, "mem_used_bytes": 0, "disk_bytes": 0, "disk_used_bytes": 0 });
 
-    for n in &node_rows {
+    let statuses = futures::stream::iter(node_rows)
+        .map(|n| {
+            let state = &state;
+            async move {
+                let live = if n.enabled {
+                    state.node_status(&n).await.ok()
+                } else {
+                    None
+                };
+                (n, live)
+            }
+        })
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await;
+    for (n, status) in &statuses {
         let public = NodePublic::from(n);
         let mut live = Value::Null;
-        if n.enabled {
-            if let Ok(p) = state.provider_for(n).await {
-                if let Ok(st) = p.node_status(&n.name).await {
-                    capacity["cores"] =
-                        json!(capacity["cores"].as_i64().unwrap_or(0) + i64::from(st.cores()));
-                    capacity["mem_bytes"] =
-                        json!(capacity["mem_bytes"].as_i64().unwrap_or(0) + st.mem_total() as i64);
-                    capacity["mem_used_bytes"] = json!(
-                        capacity["mem_used_bytes"].as_i64().unwrap_or(0) + st.mem_used() as i64
-                    );
-                    capacity["disk_bytes"] = json!(
-                        capacity["disk_bytes"].as_i64().unwrap_or(0) + st.disk_total() as i64
-                    );
-                    capacity["disk_used_bytes"] = json!(
-                        capacity["disk_used_bytes"].as_i64().unwrap_or(0) + st.disk_used() as i64
-                    );
-                    live = json!({
-                        "cpu_fraction": st.cpu,
-                        "cores": st.cores(),
-                        "mem_used_bytes": st.mem_used(),
-                        "mem_total_bytes": st.mem_total(),
-                        "disk_used_bytes": st.disk_used(),
-                        "disk_total_bytes": st.disk_total(),
-                        "pveversion": st.pveversion,
-                    });
-                }
-            }
+        if let Some(st) = status {
+            capacity["cores"] =
+                json!(capacity["cores"].as_i64().unwrap_or(0) + i64::from(st.cores()));
+            capacity["mem_bytes"] =
+                json!(capacity["mem_bytes"].as_i64().unwrap_or(0) + st.mem_total() as i64);
+            capacity["mem_used_bytes"] =
+                json!(capacity["mem_used_bytes"].as_i64().unwrap_or(0) + st.mem_used() as i64);
+            capacity["disk_bytes"] =
+                json!(capacity["disk_bytes"].as_i64().unwrap_or(0) + st.disk_total() as i64);
+            capacity["disk_used_bytes"] =
+                json!(capacity["disk_used_bytes"].as_i64().unwrap_or(0) + st.disk_used() as i64);
+            live = json!({
+                "cpu_fraction": st.cpu,
+                "cores": st.cores(),
+                "mem_used_bytes": st.mem_used(),
+                "mem_total_bytes": st.mem_total(),
+                "disk_used_bytes": st.disk_used(),
+                "disk_total_bytes": st.disk_total(),
+                "pveversion": st.pveversion,
+            });
         }
         nodes.push(json!({ "node": public, "live": live }));
     }
 
-    let vms = store_vms::list_all(state.db.pool(), None, 1000, 0).await?;
-    let unassigned = vms.iter().filter(|v| v.customer_id.is_none()).count();
-    let running = vms.iter().filter(|v| v.state == "running").count();
+    let totals = store_vms::totals(state.db.pool(), None).await?;
     let customers = users::count(state.db.pool(), Some("customer")).await?;
 
     Ok(Json(json!({
         "nodes": nodes,
         "capacity": capacity,
         "vms": {
-            "total": vms.len(),
-            "running": running,
-            "unassigned": unassigned,
-            "allocated_cores": vms.iter().map(|v| v.vcpus).sum::<i32>(),
-            "allocated_mem_mib": vms.iter().map(|v| v.memory_mib).sum::<i32>(),
-            "allocated_disk_gib": vms.iter().map(|v| v.disk_gib).sum::<i32>(),
+            "total": totals.total,
+            "running": totals.running,
+            "stopped": totals.stopped,
+            "paused": totals.paused,
+            "unassigned": totals.unassigned,
+            "allocated_cores": totals.vcpus,
+            "allocated_mem_mib": totals.memory_mib,
+            "allocated_disk_gib": totals.disk_gib,
         },
         "customers": customers,
     })))
@@ -143,10 +153,15 @@ pub async fn create_node(
     )
     .map_err(ApiError::from)?;
     let version = probe.version().await.map_err(|e| {
+        tracing::warn!(
+            code = e.code(),
+            status = e.http_status(),
+            "node probe failed during creation"
+        );
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "NODE_UNREACHABLE",
-            format!("Could not authenticate to that node: {e}"),
+            "Could not reach or authenticate to that node.",
         )
     })?;
 
@@ -282,7 +297,7 @@ pub async fn test_node(
         store_nodes::NodeHealth {
             status: "online",
             pve_version: Some(&version.version),
-            cpu_cores: nodes.first().and_then(|n| Some(i32::from(n.cores()))),
+            cpu_cores: nodes.first().map(|n| i32::from(n.cores())),
             memory_bytes: nodes.first().and_then(|n| n.maxmem.map(|v| v as i64)),
             storage_bytes: nodes.first().and_then(|n| n.maxdisk.map(|v| v as i64)),
             storage_used_bytes: nodes.first().and_then(|n| n.disk.map(|v| v as i64)),
@@ -393,15 +408,18 @@ pub async fn discovery(State(state): State<AppState>, admin: AdminUser) -> ApiRe
     for node in &nodes {
         let provider = match state.provider_for(node).await {
             Ok(p) => p,
-            Err(e) => {
-                out.push(json!({ "node": node.name, "error": e.message }));
+            Err(_) => {
+                out.push(json!({
+                    "node": node.name,
+                    "error": "The node provider is unavailable."
+                }));
                 continue;
             }
         };
         let guests = match provider.list_guests(&node.name).await {
             Ok(g) => g,
             Err(e) => {
-                out.push(json!({ "node": node.name, "error": e.to_string() }));
+                out.push(json!({ "node": node.name, "error": e.public_message() }));
                 continue;
             }
         };
@@ -455,22 +473,50 @@ pub async fn import_vms(
 
     // Existence check up-front: importing to a non-existent customer must fail loudly.
     let mut results = Vec::new();
-    for item in &body.items {
-        if let Some(cid) = item.customer_id.or(body.default_customer_id) {
-            if users::find_by_id(state.db.pool(), cid).await?.is_none() {
-                return Err(ApiError::validation_one(
-                    "customer_id",
-                    format!("No such customer: {cid}"),
-                ));
-            }
+    let customers: std::collections::BTreeSet<_> = body
+        .items
+        .iter()
+        .filter_map(|item| item.customer_id.or(body.default_customer_id))
+        .collect();
+    let plans: std::collections::BTreeSet<_> =
+        body.items.iter().filter_map(|item| item.plan_id).collect();
+    if !plans.is_empty() {
+        admin.0.require(Permission::PlanAdmin)?;
+        if sqlx::query_scalar::<_, i64>("select count(*) from plans where id=any($1)")
+            .bind(Vec::from_iter(plans.iter().copied()))
+            .fetch_one(state.db.pool())
+            .await?
+            != plans.len() as i64
+        {
+            return Err(ApiError::validation_one("plan_id", "No such plan."));
         }
     }
+    if !customers.is_empty()
+        && sqlx::query_scalar::<_, i64>("select count(*) from users where id=any($1)")
+            .bind(Vec::from_iter(customers.iter().copied()))
+            .fetch_one(state.db.pool())
+            .await?
+            != customers.len() as i64
+    {
+        return Err(ApiError::validation_one("customer_id", "No such customer."));
+    }
 
+    let mut inventory = std::collections::HashMap::new();
     for item in &body.items {
-        let node = state.node_by_id(item.node_id).await?;
-        let provider = state.provider_for(&node).await?;
-        let guests = provider.list_guests(&node.name).await?;
-        let Some(g) = guests.iter().find(|g| g.vmid as i32 == item.vmid) else {
+        if let std::collections::hash_map::Entry::Vacant(entry) = inventory.entry(item.node_id) {
+            let node = state.node_by_id(item.node_id).await?;
+            let provider = state.provider_for(&node).await?;
+            let guests = provider
+                .list_guests(&node.name)
+                .await?
+                .into_iter()
+                .filter(|g| !g.is_template())
+                .map(|g| (g.vmid as i32, g))
+                .collect::<std::collections::HashMap<_, _>>();
+            entry.insert((node, provider, guests));
+        }
+        let (node, provider, guests) = &inventory[&item.node_id];
+        let Some(g) = guests.get(&item.vmid) else {
             results.push(json!({ "vmid": item.vmid, "ok": false, "error": "not present on node" }));
             continue;
         };
@@ -546,8 +592,15 @@ pub async fn list_customers(
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::CustomerAdmin)?;
     let (limit, offset) = validation::pagination(q.limit, q.offset);
-    let rows = users::list(state.db.pool(), q.search.as_deref(), limit, offset).await?;
-    let total = users::count(state.db.pool(), None).await?;
+    let rows = users::list_by_role(
+        state.db.pool(),
+        "customer",
+        q.search.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
+    let total = users::count(state.db.pool(), Some("customer")).await?;
     let items: Vec<Value> = rows
         .iter()
         .map(|u| {
@@ -571,6 +624,24 @@ pub struct CreateCustomerBody {
     pub role: Option<String>,
 }
 
+fn requested_customer_role(role: Option<&str>) -> ApiResult<&'static str> {
+    match role.map(str::trim) {
+        None | Some("") | Some("customer") => Ok("customer"),
+        Some(_) => Err(ApiError::validation_one(
+            "role",
+            "Only customer accounts can be created from this endpoint.",
+        )),
+    }
+}
+
+async fn customer_target(state: &AppState, id: Uuid) -> ApiResult<astyrz_store::User> {
+    match users::find_by_id(state.db.pool(), id).await? {
+        Some(user) if user.role == "customer" => Ok(user),
+        // Do not disclose whether a staff account exists through a customer-management route.
+        _ => Err(ApiError::not_found()),
+    }
+}
+
 pub async fn create_customer(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -586,12 +657,9 @@ pub async fn create_customer(
         .unwrap_or_else(|| format!("{}-{}", generate_token(), generate_token()));
     validation::password(&password).map_err(|e| ApiError::validation(vec![e]))?;
 
-    let role = match body.role.as_deref() {
-        Some("admin") => "admin",
-        _ => "customer",
-    };
+    let role = requested_customer_role(body.role.as_deref())?;
 
-    let hash = hash_password(&password).map_err(|e| ApiError::internal("hash", e))?;
+    let hash = hash_password(&password).await?;
     let user = users::create(
         state.db.pool(),
         users::NewUser {
@@ -635,9 +703,7 @@ pub async fn customer_detail(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::CustomerAdmin)?;
-    let user = users::find_by_id(state.db.pool(), id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    let user = customer_target(&state, id).await?;
     let usage = store_vms::usage_for_customer(state.db.pool(), id).await?;
     let vms = store_vms::list_for_customer(state.db.pool(), id, 100, 0).await?;
     let plan = platform::plan_for_user(state.db.pool(), id).await?;
@@ -668,15 +734,20 @@ pub async fn update_customer(
     Json(body): Json<UpdateCustomerBody>,
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::CustomerAdmin)?;
-    sqlx::query(
+    customer_target(&state, id).await?;
+    let changed = sqlx::query(
         "update users set display_name = coalesce($2, display_name),
-                company = coalesce($3, company), updated_at = now() where id = $1",
+                company = coalesce($3, company), updated_at = now()
+         where id = $1 and role = 'customer'",
     )
     .bind(id)
     .bind(body.display_name)
     .bind(body.company)
     .execute(state.db.pool())
     .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::not_found());
+    }
     let user = users::find_by_id(state.db.pool(), id)
         .await?
         .ok_or_else(ApiError::not_found)?;
@@ -704,20 +775,9 @@ pub async fn set_customer_status(
             "Use active, suspended or banned.",
         ));
     }
-    let target = users::find_by_id(state.db.pool(), id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    if target.role == "admin" && body.status != "active" {
-        return Err(ApiError::forbidden());
-    }
+    customer_target(&state, id).await?;
 
-    users::set_status(state.db.pool(), id, &body.status).await?;
-    // Suspending must take effect immediately: kill every live session.
-    let revoked = if body.status == "active" {
-        0
-    } else {
-        users::revoke_all_sessions(state.db.pool(), id, None).await?
-    };
+    let revoked = users::set_status(state.db.pool(), id, &body.status).await?;
 
     platform::audit(
         state.db.pool(),
@@ -751,14 +811,21 @@ pub async fn reset_customer_password(
     Json(body): Json<ResetPasswordBody>,
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::CustomerAdmin)?;
+    customer_target(&state, id).await?;
     let generated = body.password.is_none();
     let password = body
         .password
         .unwrap_or_else(|| format!("{}-{}", generate_token(), generate_token()));
     validation::password(&password).map_err(|e| ApiError::validation(vec![e]))?;
-    let hash = hash_password(&password).map_err(|e| ApiError::internal("hash", e))?;
-    users::set_password(state.db.pool(), id, &hash).await?;
-    let revoked = users::revoke_all_sessions(state.db.pool(), id, None).await?;
+    let hash = hash_password(&password).await?;
+    let revoked = users::replace_password(
+        state.db.pool(),
+        id,
+        &hash,
+        users::PasswordProof::CustomerAdmin,
+    )
+    .await?
+    .ok_or_else(ApiError::not_found)?;
 
     platform::audit(
         state.db.pool(),
@@ -794,6 +861,15 @@ pub async fn set_customer_plan(
     Json(body): Json<PlanBody>,
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::PlanAdmin)?;
+    customer_target(&state, id).await?;
+    if let Some(plan_id) = body.plan_id {
+        if platform::find_plan(state.db.pool(), plan_id)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::validation_one("plan_id", "No such plan."));
+        }
+    }
     platform::assign_plan(state.db.pool(), id, body.plan_id).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -833,7 +909,13 @@ pub async fn assign_vm(
             return Err(ApiError::validation_one("customer_id", "No such customer."));
         }
     }
-    store_vms::set_customer(state.db.pool(), id, body.customer_id).await?;
+    if let Some(plan) = body.plan_id {
+        admin.0.require(Permission::PlanAdmin)?;
+        if platform::find_plan(state.db.pool(), plan).await?.is_none() {
+            return Err(ApiError::validation_one("plan_id", "No such plan."));
+        }
+    }
+    store_vms::assign_customer(state.db.pool(), &vm, body.customer_id, body.plan_id).await?;
 
     platform::audit(
         state.db.pool(),
@@ -845,7 +927,7 @@ pub async fn assign_vm(
             target_id: Some(vm.id.to_string()),
             ip: None,
             request_id: None,
-            metadata: json!({ "from": vm.customer_id, "to": body.customer_id }),
+            metadata: json!({ "from": vm.customer_id, "to": body.customer_id, "plan_id": body.plan_id }),
         },
     )
     .await?;
@@ -871,15 +953,20 @@ pub async fn migrate_vm(
         .ok_or_else(ApiError::not_found)?;
     let node = state.node_by_id(vm.node_id).await?;
     let provider = state.provider_for(&node).await?;
-
-    let task = provider
-        .migrate_guest(
-            &node.name,
-            vm.vmid as u32,
-            &body.target_node,
-            body.online.unwrap_or(true),
-        )
-        .await?;
+    let dest = store_nodes::find_by_name(state.db.pool(), &body.target_node)
+        .await?
+        .filter(|n| n.enabled && n.id != vm.node_id)
+        .ok_or_else(|| {
+            ApiError::validation_one("target_node", "Choose a different, enabled node.")
+        })?;
+    if store_vms::find_by_node_vmid(state.db.pool(), dest.id, vm.vmid)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(
+            "The destination already contains this VMID.",
+        ));
+    }
 
     let (op, _) = operations::enqueue(
         state.db.pool(),
@@ -890,11 +977,27 @@ pub async fn migrate_vm(
             customer_id: vm.customer_id,
             actor_id: Some(admin.0.id()),
             idempotency_key: None,
-            payload: json!({ "target": body.target_node }),
+            payload: json!({ "target": body.target_node, "target_node_id":dest.id }),
             timeout_secs: state.cfg.task_timeout_secs as i64,
         },
     )
     .await?;
+    let task = match provider
+        .migrate_guest(
+            &node.name,
+            vm.vmid as u32,
+            &body.target_node,
+            body.online.unwrap_or(true),
+        )
+        .await
+    {
+        Ok(task) => task,
+        Err(e) => {
+            let err = ApiError::from(e);
+            operations::fail(state.db.pool(), op.id, err.code, &err.message, false).await?;
+            return Err(err);
+        }
+    };
     operations::attach_upid(state.db.pool(), op.id, &task.upid).await?;
 
     Ok((
@@ -944,7 +1047,11 @@ pub async fn upsert_plan(
     // makes every start fail on PVE 8+. Round up so a plan never sells unusable memory.
     let ram_mib = b.ram_mib.map(|m| {
         let m = m.max(0) as u32;
-        if m == 0 { 0 } else { crate::guest_ops::align_memory_mib(m) as i32 }
+        if m == 0 {
+            0
+        } else {
+            crate::guest_ops::align_memory_mib(m) as i32
+        }
     });
     let plan = platform::upsert_plan(
         state.db.pool(),
@@ -1094,22 +1201,37 @@ pub async fn upsert_template(
 ) -> ApiResult<Json<Value>> {
     admin.0.require(Permission::NodeWrite)?;
     let slug = b.slug.trim().to_ascii_lowercase();
-    if slug.len() < 2 || !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.') {
-        return Err(ApiError::validation_one("slug", "Use lowercase letters, digits, dots or hyphens."));
+    if slug.len() < 2
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+    {
+        return Err(ApiError::validation_one(
+            "slug",
+            "Use lowercase letters, digits, dots or hyphens.",
+        ));
     }
     if b.name.trim().is_empty() || b.family.trim().is_empty() {
-        return Err(ApiError::validation_one("name", "Name and family are required."));
+        return Err(ApiError::validation_one(
+            "name",
+            "Name and family are required.",
+        ));
     }
     if let Some(vmid) = b.pve_vmid {
         if !(100..=999999).contains(&vmid) {
-            return Err(ApiError::validation_one("pve_vmid", "Use a VMID between 100 and 999999."));
+            return Err(ApiError::validation_one(
+                "pve_vmid",
+                "Use a VMID between 100 and 999999.",
+            ));
         }
     }
     let os_type = b.os_type.as_deref().unwrap_or("linux").to_ascii_lowercase();
     let arch = b.arch.as_deref().unwrap_or("amd64").to_ascii_lowercase();
-    if let Err((field, msg)) =
-        validate_template_meta(&os_type, &arch, b.requires_cloudinit.unwrap_or(os_type == "linux"))
-    {
+    if let Err((field, msg)) = validate_template_meta(
+        &os_type,
+        &arch,
+        b.requires_cloudinit.unwrap_or(os_type == "linux"),
+    ) {
         return Err(ApiError::validation_one(field, msg));
     }
     // Live validation: when the operator points at a VMID, prove it is a template on that
@@ -1164,17 +1286,13 @@ pub async fn upsert_template(
         b.sort_order.unwrap_or(100),
         &os_type,
         &arch,
-        b.version.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+        b.version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        b.notes.as_deref(),
     )
     .await?;
-    // Keep operator hints (like the cloud-init username) alongside the row.
-    if let Some(notes) = &b.notes {
-        let _ = sqlx::query("update os_templates set notes = $2 where id = $1")
-            .bind(row.id)
-            .bind(notes)
-            .execute(state.db.pool())
-            .await;
-    }
     platform::audit(
         state.db.pool(),
         platform::AuditEntry {
@@ -1188,7 +1306,7 @@ pub async fn upsert_template(
             metadata: serde_json::json!({ "pve_vmid": b.pve_vmid, "active": b.is_active }),
         },
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "template": row })))
 }
 
@@ -1209,7 +1327,10 @@ pub async fn list_templates(
                 let probe = async {
                     let node = state.node_by_id(node_id).await.ok()?;
                     let provider = state.provider_for(&node).await.ok()?;
-                    let cfg = provider.guest_config_json(&node.name, vmid as u32).await.ok()?;
+                    let cfg = provider
+                        .guest_config_json(&node.name, vmid as u32)
+                        .await
+                        .ok()?;
                     Some((node.name.clone(), cfg))
                 }
                 .await;
@@ -1222,10 +1343,13 @@ pub async fn list_templates(
                             .unwrap_or(false);
                         if !is_template {
                             health = "not_template".into();
-                            detail = format!("VMID {vmid} on {node_name} is a normal VM, not a template.");
+                            detail = format!(
+                                "VMID {vmid} on {node_name} is a normal VM, not a template."
+                            );
                         } else if cfg.get("lock").and_then(|v| v.as_str()).is_some() {
                             health = "locked".into();
-                            detail = format!("VMID {vmid} on {node_name} is locked by a running task.");
+                            detail =
+                                format!("VMID {vmid} on {node_name} is locked by a running task.");
                         } else {
                             health = "ready".into();
                             detail = format!("Template VMID {vmid} verified on {node_name}.");
@@ -1293,13 +1417,24 @@ pub async fn deactivate_template(
             metadata: serde_json::json!({}),
         },
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[cfg(test)]
 mod template_meta_tests {
-    use super::validate_template_meta;
+    use super::{requested_customer_role, validate_template_meta};
+
+    #[test]
+    fn customer_creation_cannot_select_an_admin_role() {
+        assert_eq!(requested_customer_role(None).unwrap(), "customer");
+        assert_eq!(
+            requested_customer_role(Some("customer")).unwrap(),
+            "customer"
+        );
+        assert!(requested_customer_role(Some("admin")).is_err());
+        assert!(requested_customer_role(Some("staff")).is_err());
+    }
 
     #[test]
     fn accepts_linux_with_and_without_cloudinit() {
@@ -1316,7 +1451,9 @@ mod template_meta_tests {
     #[test]
     fn rejects_cloudinit_on_windows_and_bsd() {
         assert_eq!(
-            validate_template_meta("windows", "amd64", true).unwrap_err().0,
+            validate_template_meta("windows", "amd64", true)
+                .unwrap_err()
+                .0,
             "requires_cloudinit"
         );
         assert_eq!(
@@ -1327,8 +1464,18 @@ mod template_meta_tests {
 
     #[test]
     fn rejects_unknown_family_and_arch() {
-        assert_eq!(validate_template_meta("solaris", "amd64", false).unwrap_err().0, "os_type");
-        assert_eq!(validate_template_meta("linux", "sparc", false).unwrap_err().0, "arch");
+        assert_eq!(
+            validate_template_meta("solaris", "amd64", false)
+                .unwrap_err()
+                .0,
+            "os_type"
+        );
+        assert_eq!(
+            validate_template_meta("linux", "sparc", false)
+                .unwrap_err()
+                .0,
+            "arch"
+        );
     }
 }
 
@@ -1362,7 +1509,7 @@ pub async fn repair_guests(
                 }),
             },
         )
-        .await;
+        .await?;
     }
 
     Ok(Json(serde_json::json!({

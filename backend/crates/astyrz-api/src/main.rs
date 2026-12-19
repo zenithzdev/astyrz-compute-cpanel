@@ -93,7 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let discord = match astyrz_discord::DiscordRuntime::from_env() {
         Ok(Some(runtime)) => Some(Arc::new(runtime)),
         Ok(None) => {
-            tracing::warn!("Discord integration is disabled (DISCORD_CLIENT_ID/SECRET/BOT_TOKEN not set)");
+            tracing::warn!(
+                "Discord integration is disabled (DISCORD_CLIENT_ID/SECRET/BOT_TOKEN not set)"
+            );
             None
         }
         Err(e) => {
@@ -127,11 +129,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hash = astyrz_auth::password::hash_password(&password)?;
         match astyrz_store::users::find_by_email(state.db.pool(), &email).await? {
             Some(existing) => {
-                astyrz_store::users::set_password(state.db.pool(), existing.id, &hash).await?;
-                sqlx::query("update users set role = 'admin' where id = $1")
-                    .bind(existing.id)
-                    .execute(state.db.pool())
-                    .await?;
+                astyrz_store::users::replace_password(
+                    state.db.pool(),
+                    existing.id,
+                    &hash,
+                    astyrz_store::users::PasswordProof::BootstrapAdmin,
+                )
+                .await?
+                .ok_or("Account changed")?;
                 println!("admin updated: {}", existing.email);
             }
             None => {
@@ -198,11 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // recovery loop. The engine claims each result with a conditional UPDATE, so running several
     // API instances is safe; only one of them can claim a given member.
     match astyrz_store::discord::recover_interrupted(state.db.pool()).await {
-        Ok((results, jobs)) if results > 0 || jobs > 0 => tracing::warn!(
-            results,
-            jobs,
-            "recovered interrupted Discord recovery work"
-        ),
+        Ok((results, jobs)) if results > 0 || jobs > 0 => {
+            tracing::warn!(results, jobs, "recovered interrupted Discord recovery work")
+        }
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "could not recover Discord recovery work"),
     }
@@ -233,9 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // refresher because claiming is `skip locked`.
     automation::spawn(state.clone());
 
-    // Invite-only deployments: remove sign-ups that predate the allowlist. Only accounts
-    // that own nothing (no VM, invoice or payment) are ever deleted, so a real customer can
-    // never be caught by this sweep.
+    // Optional invite-only cleanup. The store rechecks activity under lock.
     if state.cfg.purge_unlisted && !state.cfg.email_allowlist.is_empty() {
         let sweep = state.clone();
         tokio::spawn(async move {
@@ -246,17 +247,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if sweep.cfg.email_allowed(&email) {
                                 continue;
                             }
-                            match astyrz_store::users::delete(sweep.db.pool(), id).await {
+                            match astyrz_store::users::delete_unused(sweep.db.pool(), id, &email)
+                                .await
+                            {
                                 Ok(true) => tracing::warn!(
-                                    email = %email,
+                                    user_id = %id,
                                     "removed an account that is not on the e-mail allowlist"
                                 ),
                                 Ok(false) => {}
-                                Err(e) => tracing::error!(error = %e, "allowlist sweep failed to delete"),
+                                Err(e) => {
+                                    tracing::error!(error = %e, "allowlist sweep failed to delete")
+                                }
                             }
                         }
                     }
-                    Err(e) => tracing::error!(error = %e, "allowlist sweep could not list customers"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "allowlist sweep could not list customers")
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
@@ -276,7 +283,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let index_path = index.clone();
             let index_html = std::fs::read_to_string(&index)?;
             app = app
-                .nest_service("/assets", ServeDir::new(dir.join("assets")))
+                .nest_service(
+                    "/assets",
+                    tower::ServiceBuilder::new()
+                        .layer(tower_http::compression::CompressionLayer::new())
+                        .service(ServeDir::new(dir.join("assets"))),
+                )
                 .route_service("/favicon.svg", ServeFile::new(dir.join("favicon.svg")))
                 .fallback(move |uri: axum::http::Uri| {
                     use axum::response::{Html, IntoResponse};
@@ -296,6 +308,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Apply to the HTML fallback and assets as well as API responses.
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        middleware::security_headers,
+    ));
     let listener = TcpListener::bind(cfg.bind).await?;
     tracing::info!(addr = %cfg.bind, version = state.version, "Astyrz Compute API listening");
 
@@ -333,7 +350,10 @@ async fn shutdown_signal() {
 /// Used by tests to build the router without binding a socket.
 #[allow(dead_code)]
 pub async fn test_app(state: AppState) -> axum::Router {
-    routes::build(state)
+    routes::build(state.clone()).layer(axum::middleware::from_fn_with_state(
+        state,
+        middleware::security_headers,
+    ))
 }
 
 #[allow(dead_code)]

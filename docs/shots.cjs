@@ -91,7 +91,7 @@ async function contextWith(browser, email, viewport = { width: 1440, height: 900
 
   // ---- 2. admin portal ----
   {
-    const ctx = await contextWith(browser, 'admin@demo.local')
+    const ctx = await contextWith(browser, 'demo1@example.com')
     const p = await ctx.newPage()
     const go = async (file, url) => {
       await p.goto(BASE + url, { waitUntil: 'domcontentloaded' }).catch(() => {})
@@ -118,11 +118,11 @@ async function contextWith(browser, email, viewport = { width: 1440, height: 900
   }
 
   // ---- 3. customer portal ----
-  const aliceSession = await sessionFor('alice@demo.local')
+  const aliceSession = await sessionFor('demo2@example.com')
   const vms = (await (await fetch(`${BASE}/api/v1/vms`, { headers: { Cookie: `astyrz_session=${aliceSession}` } })).json()).vms
   const vm = vms.find((v) => v.name === 'web-prod-01') || vms[0]
   {
-    const ctx = await contextWith(browser, 'alice@demo.local')
+    const ctx = await contextWith(browser, 'demo3@example.com')
     const p = await ctx.newPage()
     await installDemoLive(p)
     const go = async (file, url) => {
@@ -151,7 +151,7 @@ async function contextWith(browser, email, viewport = { width: 1440, height: 900
 
   // ---- 4. mobile ----
   {
-    const ctx = await contextWith(browser, 'alice@demo.local', { width: 390, height: 844 }, true)
+    const ctx = await contextWith(browser, 'demo4@example.com', { width: 390, height: 844 }, true)
     const p = await ctx.newPage()
     await installDemoLive(p)
     const go = async (file, url) => {

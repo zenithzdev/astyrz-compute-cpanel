@@ -1,11 +1,10 @@
-import { motion } from 'framer-motion'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { api, ApiFailure } from '../lib/api'
+import { ApiFailure } from '../lib/api'
 import { useSession } from '../lib/session'
 import { Button, ErrorNote, Field, Input } from '../ui'
-import { BrandRow } from '../brand'
+import { AuthShell } from './auth-shell'
 
 /// Turns any sign-in failure into something a customer can act on: locks and rate limits
 /// carry the remaining wait, network faults say so instead of "Failed to fetch", and server
@@ -57,10 +56,11 @@ function loginError(err: unknown): { message: string; cooldown: number } {
 }
 
 export function AuthPage() {
-  const { signIn, refresh } = useSession()
+  const { signIn, error: connectionError } = useSession()
   const navigate = useNavigate()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [visible, setVisible] = useState(false)
   const [totp, setTotp] = useState('')
   const [needTotp, setNeedTotp] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -77,17 +77,16 @@ export function AuthPage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
-    if (cooldown > 0) return
+    if (busy || cooldown > 0) return
     setBusy(true)
     setError(null)
     try {
-      const res = await signIn(email, password, needTotp ? totp : undefined)
+      const res = await signIn(email.trim(), password, needTotp ? totp.trim() : undefined)
       if (res.totpRequired) {
         setNeedTotp(true)
       } else {
         navigate('/')
       }
-      await refresh()
     } catch (err) {
       if (err instanceof ApiFailure && err.code === 'TOTP_REQUIRED') {
         setNeedTotp(true)
@@ -102,27 +101,17 @@ export function AuthPage() {
   }
 
   return (
-    <div className="relative z-10 flex min-h-screen flex-col">
-      <header className="flex items-center justify-between px-6 py-5 sm:px-8">
-        <BrandRow size={38} />
-        <span className="flex items-center gap-2 text-[11.5px] text-dim">
-          <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-          Control plane online
-        </span>
-      </header>
-
-      <main className="flex flex-1 items-center justify-center px-5 pb-20">
-        <div className="w-full max-w-[420px]">
-          <div className="bubble-card rounded-xl3 p-7 sm:p-8">
-            <h1 className="text-[30px] font-bold leading-tight tracking-[-0.03em] text-ink">
-              Sign in
+    <AuthShell>
+          <div className="bubble-card rounded-xl3 p-6 sm:p-8">
+            <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.035em] text-ink">
+              {needTotp ? 'Verify your sign-in' : 'Sign in'}
             </h1>
             <p className="mt-2 text-[13.5px] leading-relaxed text-muted">
-              Use the credentials issued with your service to continue.
+              {needTotp ? 'Enter your authenticator or recovery code.' : 'Manage your servers, billing and support.'}
             </p>
 
             <form onSubmit={submit} className="mt-7 space-y-4">
-              {error && <ErrorNote>{error}</ErrorNote>}
+              {(error || connectionError) && <ErrorNote>{error || connectionError}</ErrorNote>}
 
               <Field label="Email">
                 <Input
@@ -130,22 +119,30 @@ export function AuthPage() {
                   autoComplete="email"
                   required
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  maxLength={254}
+                  onChange={(e) => { setEmail(e.target.value); setNeedTotp(false); setTotp('') }}
                   placeholder="you@company.com"
                 />
               </Field>
 
               <div>
-                <Field label="Password">
+                <label htmlFor="login-password" className="mb-1.5 block text-[13px] font-medium text-ink">Password</label>
+                <div className="relative">
                   <Input
-                    type="password"
+                    id="login-password"
+                    type={visible ? 'text' : 'password'}
+                    className="pr-12"
                     autoComplete="current-password"
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Enter your password"
                   />
-                </Field>
+                  <button type="button" className="absolute inset-y-0 right-0 grid w-11 place-items-center text-muted hover:text-ink"
+                    aria-label={visible ? 'Hide password' : 'Show password'} aria-pressed={visible} onClick={() => setVisible(!visible)}>
+                    {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
                 <div className="mt-2 text-right">
                   <Link
                     to="/forgot-password"
@@ -166,6 +163,7 @@ export function AuthPage() {
                     onChange={(e) => setTotp(e.target.value)}
                     placeholder="123456"
                     autoComplete="one-time-code"
+                    required
                     autoFocus
                     className="tnum font-mono tracking-[0.2em]"
                   />
@@ -191,24 +189,7 @@ export function AuthPage() {
               </Button>
             </form>
 
-            <p className="mt-6 border-t border-line pt-5 text-[12.5px] leading-relaxed text-dim">
-              Accounts are created by your provider. If you have lost access, contact support.
-            </p>
           </div>
-
-          <p className="mt-5 text-center text-[12px] text-dim">
-            Secured with encrypted sessions and CSRF protection.
-          </p>
-        </div>
-      </main>
-
-      <footer className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 px-6 py-5 text-[12px] text-dim">
-        <span>Astyrz Compute</span>
-        <span className="text-line-strong max-sm:hidden">·</span>
-        <span>Control plane v1</span>
-        <span className="text-line-strong max-sm:hidden">·</span>
-        <span>All actions are audited</span>
-      </footer>
-    </div>
+    </AuthShell>
   )
 }

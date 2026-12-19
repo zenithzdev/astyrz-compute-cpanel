@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import type { ReactNode } from 'react'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react'
 
@@ -59,6 +59,7 @@ export function Button({
       type={type}
       title={title}
       aria-label={ariaLabel ?? title}
+      aria-busy={loading || undefined}
       onClick={onClick}
       disabled={disabled || loading}
       className={`${base} ${sizes} ${variants[variant]} ${full ? 'w-full' : ''} ${className}`}
@@ -126,7 +127,7 @@ export function PageHeader({
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="display-title text-[20px] font-semibold leading-tight tracking-[-0.02em] sm:text-[22px]">
+          <h1 className="display-title min-w-0 break-words text-[24px] font-semibold leading-tight tracking-[-0.035em] sm:text-[28px]">
             {title}
           </h1>
           {badge}
@@ -135,7 +136,7 @@ export function PageHeader({
           <p className="mt-1 max-w-[74ch] text-[13px] leading-relaxed text-muted">{subtitle}</p>
         )}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </header>
   )
 }
@@ -486,13 +487,24 @@ export function Tabs<T extends string>({
       role="tablist"
       className="flex max-w-full gap-0.5 overflow-x-auto border-b border-line scroll-thin"
     >
-      {tabs.map((t) => {
+      {tabs.map((t, i) => {
         const on = active === t.id
         return (
           <button
             key={t.id}
             role="tab"
+            type="button"
+            tabIndex={on ? 0 : -1}
             aria-selected={on}
+            onKeyDown={e => {
+              const next = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i + tabs.length - 1) % tabs.length,
+                Home: 0, End: tabs.length - 1 }[e.key]
+              if (next === undefined) return
+              e.preventDefault()
+              const button = e.currentTarget.parentElement?.children[next] as HTMLButtonElement | undefined
+              button?.focus()
+              onChange(tabs[next].id)
+            }}
             onClick={() => onChange(t.id)}
             className={`relative shrink-0 px-3 py-2.5 text-[13.5px] font-medium transition-colors ${
               on ? 'text-ink' : 'text-muted hover:text-ink'
@@ -526,6 +538,42 @@ export function Tabs<T extends string>({
 
 // ---------------------------------------------------------------- overlay
 
+export function useDialogFocus<T extends HTMLElement>(open: boolean, close: () => void) {
+  const ref = useRef<T>(null)
+  const latest = useRef(close)
+  latest.current = close
+  useEffect(() => {
+    const node = ref.current
+    if (!open || !node) return
+    const trigger = document.activeElement as HTMLElement | null
+    const previous = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const controls = () => Array.from(node.querySelectorAll<HTMLElement>(
+      'button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]',
+    )).filter(el => el.tabIndex >= 0 && el.getClientRects().length)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !node.contains(document.activeElement)) return
+      if (e.key === 'Escape') { e.preventDefault(); latest.current(); return }
+      if (e.key !== 'Tab') return
+      const targets = controls()
+      const first = targets[0] ?? node
+      const last = targets[targets.length - 1] ?? node
+      if (document.activeElement === node || document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first).focus()
+      }
+    }
+    if (!node.contains(trigger)) (controls()[0] ?? node).focus({ preventScroll: true })
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      document.body.style.overflow = previous
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+    }
+  }, [open])
+  return ref
+}
+
 export function Modal({
   open,
   onClose,
@@ -541,19 +589,7 @@ export function Modal({
   footer?: ReactNode
   width?: string
 }) {
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      document.body.style.overflow = prev
-    }
-  }, [open, onClose])
+  const dialog = useDialogFocus<HTMLDivElement>(open, onClose)
 
   if (typeof document === 'undefined') return null
 
@@ -574,6 +610,8 @@ export function Modal({
           <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px]" onClick={onClose} />
           <motion.div
             role="dialog"
+            ref={dialog}
+            tabIndex={-1}
             aria-modal="true"
             aria-label={title}
             className={`elevated relative flex max-h-[92dvh] w-full flex-col rounded-t-2xl sm:max-h-[min(86dvh,760px)] sm:rounded-xl3 ${width}`}
@@ -770,7 +808,7 @@ export function ToastHost() {
   }, [])
 
   return (
-    <div className="safe-bottom pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(94vw,380px)] flex-col gap-2">
+    <div role="status" aria-live="polite" className="safe-bottom pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[min(calc(100vw-2rem),380px)] flex-col gap-2">
       <AnimatePresence>
         {items.map((i) => (
           <motion.div

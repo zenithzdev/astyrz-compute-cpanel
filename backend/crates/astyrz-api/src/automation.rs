@@ -8,7 +8,6 @@ use crate::state::AppState;
 use astyrz_core::power::PowerAction;
 use astyrz_proxmox::Hypervisor;
 use astyrz_store::{billing as billing_store, jobs as store, platform, vms as vm_store};
-use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::time::Instant;
 use uuid::Uuid;
@@ -19,7 +18,7 @@ const TICK_SECONDS: u64 = 5;
 
 fn worker_id() -> String {
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "astyrzd".into());
-    format!("{host}:{}", std::process::id())
+    format!("{host}:{}:{}", std::process::id(), Uuid::new_v4())
 }
 
 fn suspend_allowed() -> bool {
@@ -41,26 +40,42 @@ pub fn spawn(state: AppState) {
     });
 }
 
-async fn tick(state: &AppState, me: &str) -> Result<(), astyrz_store::error::StoreError> {
-    // Promote due schedules into jobs, keyed per interval bucket so a repeat tick is a no-op.
-    for sched in store::due_schedules(state.db.pool()).await? {
-        let bucket = Utc::now().timestamp() / sched.interval_seconds.max(1);
-        let key = format!("{}:{}", sched.kind, bucket);
-        if let Ok(Some(_)) = store::enqueue(
-            state.db.pool(),
-            store::NewJob {
-                kind: &sched.kind,
-                payload: json!({ "scheduled": true }),
-                idempotency_key: Some(key),
-                run_at: None,
-                max_attempts: Some(3),
-                priority: Some(200),
-                created_by: None,
-            },
-        )
-        .await
-        {}
+pub fn schedule_flags() -> (bool, bool) {
+    let enabled = std::env::var("ASTYRZ_ENABLE_VM_SCHEDULES").as_deref() == Ok("1");
+    (
+        enabled && std::env::var("ASTYRZ_ALLOW_SCHEDULED_POWER").as_deref() == Ok("1"),
+        enabled && std::env::var("ASTYRZ_ALLOW_BACKUP").as_deref() == Ok("1"),
+    )
+}
+
+fn store_failure(context: &'static str, error: astyrz_store::StoreError) -> String {
+    tracing::error!(context, error = %error, "automation persistence error");
+    match error {
+        astyrz_store::StoreError::NotFound { .. } => {
+            "The requested record no longer exists.".to_string()
+        }
+        astyrz_store::StoreError::RequestExists => {
+            "A matching request is already pending.".to_string()
+        }
+        astyrz_store::StoreError::PoolExhausted => {
+            "There are no free addresses in the requested pool.".to_string()
+        }
+        astyrz_store::StoreError::Conflict(_) | astyrz_store::StoreError::Busy(_) => {
+            "The requested operation conflicts with current state.".to_string()
+        }
+        astyrz_store::StoreError::Quota(violation) => violation.message(),
+        astyrz_store::StoreError::Sqlx(_)
+        | astyrz_store::StoreError::Migrate(_)
+        | astyrz_store::StoreError::Decode(_) => {
+            "Automation could not complete because stored data is unavailable.".to_string()
+        }
     }
+}
+
+async fn tick(state: &AppState, me: &str) -> Result<(), astyrz_store::error::StoreError> {
+    store::enqueue_due(state.db.pool()).await?;
+    let (power, backup) = schedule_flags();
+    store::enqueue_vm_due(state.db.pool(), power, backup).await?;
 
     // Drain a few jobs per tick so one slow handler cannot starve the queue.
     for _ in 0..8 {
@@ -68,7 +83,18 @@ async fn tick(state: &AppState, me: &str) -> Result<(), astyrz_store::error::Sto
             break;
         };
         let started = Instant::now();
-        let outcome = run_job(state, &job.kind, &job.payload, &job.id).await;
+        let work = run_job(state, &job.kind, &job.payload, &job.id);
+        tokio::pin!(work);
+        let outcome = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(LEASE_SECONDS as u64 / 3)) => {
+                    if !store::extend_lease(state.db.pool(),job.id,me,LEASE_SECONDS).await? {
+                        break Err("Worker no longer owns this job".into());
+                    }
+                }
+            }
+        };
         let ms = started.elapsed().as_millis() as i64;
 
         // A cancelled job no longer counts as leased; drop the result silently.
@@ -91,7 +117,12 @@ async fn tick(state: &AppState, me: &str) -> Result<(), astyrz_store::error::Sto
 
         match outcome {
             Ok(value) => {
-                store::succeed(state.db.pool(), job.id, me, value.clone()).await?;
+                if !store::succeed(state.db.pool(), job.id, me, value).await? {
+                    continue;
+                }
+                if job.payload.get("schedule_id").is_some() {
+                    store::record_dispatch(state.db.pool(), job.id, "submitted").await?;
+                }
                 store::record_run(
                     state.db.pool(),
                     job.id,
@@ -106,6 +137,12 @@ async fn tick(state: &AppState, me: &str) -> Result<(), astyrz_store::error::Sto
             Err(err) => {
                 let status =
                     store::fail(state.db.pool(), job.id, me, &err, BACKOFF_BASE_SECONDS).await?;
+                if status == "unknown" {
+                    continue;
+                }
+                if job.payload.get("schedule_id").is_some() {
+                    store::record_dispatch(state.db.pool(), job.id, &status).await?;
+                }
                 store::record_run(
                     state.db.pool(),
                     job.id,
@@ -128,6 +165,26 @@ async fn run_job(
     payload: &Value,
     job_id: &Uuid,
 ) -> Result<Value, String> {
+    if matches!(kind, "vm.scheduled_power" | "backup.scheduled") {
+        if payload.get("schedule_id").is_some() {
+            let (power, backup) = schedule_flags();
+            if !(if kind == "backup.scheduled" {
+                backup
+            } else {
+                power
+            }) {
+                return Err("Schedule is disabled.".into());
+            }
+        }
+        if !store::schedule_authorized(state.db.pool(), *job_id)
+            .await
+            .unwrap_or(false)
+        {
+            return Err(
+                "Scheduled action expired, was cancelled or is no longer authorized.".into(),
+            );
+        }
+    }
     match kind {
         "billing.expiry_warning" => expiry_warning(state).await,
         "billing.renewal_reminder" => renewal_reminder(state).await,
@@ -135,8 +192,8 @@ async fn run_job(
         "vm.auto_suspend" => auto_suspend(state).await,
         "vm.auto_unsuspend" => auto_unsuspend(state).await,
         "vm.scheduled_power" => scheduled_power(state, payload, job_id).await,
-        "backup.scheduled" => scheduled_backup(state, payload).await,
-        "provision.cleanup" => provision_cleanup(state, payload).await,
+        "backup.scheduled" => scheduled_backup(state, payload, job_id).await,
+        "provision.cleanup" => provision_cleanup(state, payload, *job_id).await,
         "node.health" => node_health(state).await,
         other => Err(format!("unknown job kind: {other}")),
     }
@@ -148,7 +205,7 @@ async fn run_job(
 async fn expiry_warning(state: &AppState) -> Result<Value, String> {
     let services = billing_store::expiring_services(state.db.pool(), 7)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("expiry_warning lookup", e))?;
     let mut sent = 0;
     for svc in &services {
         let link = format!("/servers/{}", svc.id);
@@ -177,10 +234,10 @@ async fn expiry_warning(state: &AppState) -> Result<Value, String> {
 async fn renewal_reminder(state: &AppState) -> Result<Value, String> {
     let services = billing_store::expiring_services(state.db.pool(), 3)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("renewal_reminder lookup", e))?;
     let mut sent = 0;
     for svc in &services {
-        let link = format!("/billing");
+        let link = "/billing".to_string();
         if !notify_once(state, svc.customer_id, "renewal_reminder", &link, 20).await {
             continue;
         }
@@ -201,14 +258,14 @@ async fn renewal_reminder(state: &AppState) -> Result<Value, String> {
 async fn overdue_detection(state: &AppState) -> Result<Value, String> {
     let overdue = billing_store::overdue_services(state.db.pool())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("overdue_detection lookup", e))?;
     let mut marked = 0;
     for svc in &overdue {
         if billing_store::mark_overdue(state.db.pool(), svc.id)
             .await
             .unwrap_or(false)
         {
-            let link = format!("/billing");
+            let link = "/billing".to_string();
             let _ = store::notify(
                 state.db.pool(),
                 svc.customer_id,
@@ -236,7 +293,7 @@ async fn notify_once(state: &AppState, user_id: Uuid, kind: &str, link: &str, ho
 async fn auto_suspend(state: &AppState) -> Result<Value, String> {
     let candidates = billing_store::suspended_candidates(state.db.pool())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("auto_suspend lookup", e))?;
     let gate = suspend_allowed();
     let mut suspended = 0;
     for svc in &candidates {
@@ -255,9 +312,14 @@ async fn auto_suspend(state: &AppState) -> Result<Value, String> {
             .await;
             continue;
         }
-        if billing_store::set_billing_state(state.db.pool(), svc.vm_id, "suspended")
-            .await
-            .unwrap_or(false)
+        if billing_store::set_billing_state(
+            state.db.pool(),
+            svc.vm_id,
+            svc.customer_id,
+            "suspended",
+        )
+        .await
+        .unwrap_or(false)
         {
             suspended += 1;
         }
@@ -270,10 +332,10 @@ async fn auto_suspend(state: &AppState) -> Result<Value, String> {
 async fn auto_unsuspend(state: &AppState) -> Result<Value, String> {
     let ready = billing_store::verified_payment_services(state.db.pool())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("auto_unsuspend lookup", e))?;
     let mut restored = 0;
     for svc in &ready {
-        if billing_store::set_billing_state(state.db.pool(), svc.vm_id, "active")
+        if billing_store::set_billing_state(state.db.pool(), svc.vm_id, svc.customer_id, "active")
             .await
             .unwrap_or(false)
         {
@@ -315,17 +377,8 @@ async fn scheduled_power(
     };
     let vm = vm_store::find_by_id(state.db.pool(), vm_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| store_failure("scheduled_power lookup", e))?
         .ok_or_else(|| "server no longer exists".to_string())?;
-    let node = astyrz_store::nodes::find_by_id(state.db.pool(), vm.node_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "node no longer exists".to_string())?;
-    let provider = state
-        .provider_for(&node)
-        .await
-        .map_err(|e| e.message.clone())?;
-
     if std::env::var("ASTYRZ_ALLOW_SCHEDULED_POWER").as_deref() != Ok("1") {
         return Ok(json!({
             "action": action, "vm_id": vm_id, "executed": false,
@@ -333,10 +386,54 @@ async fn scheduled_power(
         }));
     }
 
-    provider
-        .power(&node.name, vm.vmid as u32, act, Some(300))
+    check_assignment(payload, &vm)?;
+    let node = state
+        .node_by_id(vm.node_id)
         .await
-        .map_err(|e| format!("power action failed: {e}"))?;
+        .map_err(|_| "The server node is unavailable.".to_string())?;
+    let provider = state
+        .provider_for(&node)
+        .await
+        .map_err(|_| "The hypervisor provider is unavailable.".to_string())?;
+    let key = format!("scheduled-power:{job_id}");
+    let (op, new) = astyrz_store::operations::enqueue(
+        state.db.pool(),
+        astyrz_store::operations::NewOperation {
+            kind: &format!("power.{action}"),
+            vm_id: Some(vm.id),
+            node_id: Some(vm.node_id),
+            customer_id: vm.customer_id,
+            actor_id: None,
+            idempotency_key: Some(&key),
+            payload: json!({"action":action}),
+            timeout_secs: 600,
+        },
+    )
+    .await
+    .map_err(|_| "Could not reserve server for scheduled power action".to_string())?;
+    if new {
+        match provider
+            .power(&node.name, vm.vmid as u32, act, Some(300))
+            .await
+        {
+            Ok(task) => astyrz_store::operations::attach_upid(state.db.pool(), op.id, &task.upid)
+                .await
+                .map_err(|_| "Power task needs reconciliation".to_string())?,
+            Err(_) => {
+                let _ = astyrz_store::operations::fail(
+                    state.db.pool(),
+                    op.id,
+                    "POWER_FAILED",
+                    "Scheduled power task could not be confirmed.",
+                    false,
+                )
+                .await;
+                return Err("Power task could not be confirmed; review the node.".into());
+            }
+        }
+    } else if op.pve_upid.is_none() || op.state == "failed" {
+        return Err("Review the previous power task on the node before rescheduling.".into());
+    }
     let _ = platform::audit(
         state.db.pool(),
         platform::AuditEntry {
@@ -351,10 +448,23 @@ async fn scheduled_power(
         },
     )
     .await;
-    Ok(json!({ "action": action, "vm_id": vm_id, "executed": true }))
+    Ok(json!({ "action": action, "vm_id": vm_id, "executed": true, "operation_id":op.id }))
 }
 
-async fn scheduled_backup(state: &AppState, payload: &Value) -> Result<Value, String> {
+fn check_assignment(payload: &Value, vm: &astyrz_store::Vm) -> Result<(), String> {
+    if payload.get("customer_id") != Some(&json!(vm.customer_id))
+        || payload.get("node_id") != Some(&json!(vm.node_id))
+    {
+        return Err("Schedule has no matching server assignment. Review and reschedule it.".into());
+    }
+    Ok(())
+}
+
+async fn scheduled_backup(
+    state: &AppState,
+    payload: &Value,
+    job_id: &Uuid,
+) -> Result<Value, String> {
     let vm_id: Uuid = payload
         .get("vm_id")
         .and_then(Value::as_str)
@@ -362,7 +472,7 @@ async fn scheduled_backup(state: &AppState, payload: &Value) -> Result<Value, St
         .ok_or_else(|| "vm_id missing from payload".to_string())?;
     let vm = vm_store::find_by_id(state.db.pool(), vm_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| store_failure("scheduled_backup lookup", e))?
         .ok_or_else(|| "server no longer exists".to_string())?;
 
     if std::env::var("ASTYRZ_ALLOW_BACKUP").as_deref() != Ok("1") {
@@ -371,45 +481,57 @@ async fn scheduled_backup(state: &AppState, payload: &Value) -> Result<Value, St
             "reason": "ASTYRZ_ALLOW_BACKUP is not enabled on this deployment"
         }));
     }
-    let storage = payload
-        .get("storage")
-        .and_then(Value::as_str)
-        .unwrap_or("local");
-    let row =
-        astyrz_store::backups::create(state.db.pool(), vm.id, storage, "scheduled", None, None)
-            .await
-            .map_err(|e| e.to_string())?;
-    Ok(json!({ "vm_id": vm_id, "created": true, "storage": storage, "backup_id": row.id }))
+    check_assignment(payload, &vm)?;
+    let mut result = crate::routes::vms::submit_backup(
+        state,
+        &vm,
+        payload.get("storage").and_then(Value::as_str),
+        None,
+        Some(*job_id),
+    )
+    .await
+    .map_err(|_| "The backup task could not be submitted.".to_string())?;
+    result["vm_id"] = json!(vm_id);
+    result["created"] = json!(true);
+    Ok(result)
 }
 
 /// Cleans up after a deployment that never finished: returns its addresses to the pool.
-async fn provision_cleanup(state: &AppState, payload: &Value) -> Result<Value, String> {
+async fn provision_cleanup(
+    state: &AppState,
+    payload: &Value,
+    job_id: Uuid,
+) -> Result<Value, String> {
     let vm_id: Uuid = payload
         .get("vm_id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| "vm_id missing from payload".to_string())?;
-    let released = astyrz_store::ipam::release_all_for_vm(state.db.pool(), vm_id)
+    let released = astyrz_store::ipam::release_all_for_vm(state.db.pool(), vm_id, job_id)
         .await
-        .map_err(|e| e.to_string())?;
-    if billing_store::set_billing_state(state.db.pool(), vm_id, "failed")
-        .await
-        .unwrap_or(false)
-    {}
+        .map_err(|_| {
+            "Deployment cleanup requires review of the current guest and address assignments."
+                .to_string()
+        })?;
+    // A provisioning failure is not a billing state. The job records the cleanup.
     Ok(json!({ "vm_id": vm_id, "addresses_released": released }))
 }
 
 /// Read-only node probe; writes an audit row only when the reachability state changes.
 async fn node_health(state: &AppState) -> Result<Value, String> {
-    let nodes = astyrz_store::nodes::list(state.db.pool())
+    let nodes = astyrz_store::nodes::list_enabled(state.db.pool())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| store_failure("node_health lookup", e))?;
     let mut up = 0;
     let mut down = 0;
     for node in &nodes {
         let probe = match state.provider_for(node).await {
-            Ok(p) => p.version().await.map(|_| ()).map_err(|e| e.to_string()),
-            Err(e) => Err(e.message.clone()),
+            Ok(p) => p
+                .version()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.public_message().to_string()),
+            Err(_) => Err("The node provider is unavailable.".to_string()),
         };
         match probe {
             Ok(_) => up += 1,

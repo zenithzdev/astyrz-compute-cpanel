@@ -61,7 +61,7 @@ Original Phase 2 definition:
 - Implement `GET /api/v1/servers`, `/servers/:id`, `/servers/:id/resources`, `/admin/nodes`.
 - Port `SyncServerUsagesJob` maths to `astyrz-core::resources` with unit tests.
 - Exit test: for all 7 VMs, Rust `/resources` numbers equal the Proxmox-derived values;
-  tenant isolation test passes (rivernode sees 3, iconic 1, admin 7).
+  tenant isolation test passes (customer-a sees 3, customer-b 1, admin 7).
 - Rollback: PHP endpoints unchanged; Rust is read-only and unlinked from the UI.
 
 ## Phase 4 — Auth parity

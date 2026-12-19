@@ -21,7 +21,7 @@ import {
 type Invoice = {
   id: string
   number: string
-  status: 'draft' | 'open' | 'paid' | 'void'
+  status: 'draft' | 'open' | 'issued' | 'overdue' | 'paid' | 'void'
   currency: string
   subtotal_cents: number
   tax_rate_bp: number
@@ -71,6 +71,7 @@ type Summary = {
 
 export function invoiceTone(status: string): 'ok' | 'warn' | 'bad' | 'neutral' {
   if (status === 'paid') return 'ok'
+  if (status === 'overdue') return 'bad'
   if (status === 'void') return 'neutral'
   return 'warn'
 }
@@ -174,7 +175,8 @@ export function BillingPage() {
           ) : (
             <div className="divide-y divide-line/70">
               {invoices.map((inv) => {
-                const overdue = inv.status === 'open' && new Date(inv.due_at) < new Date()
+                const overdue = inv.status === 'overdue' ||
+                  (['open', 'issued'].includes(inv.status) && new Date(inv.due_at) < new Date())
                 return (
                   <button
                     key={inv.id}

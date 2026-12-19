@@ -5,18 +5,18 @@ const BASE = process.env.BASE || 'http://localhost:4173'
 
 const now = new Date().toISOString()
 const me = {
-  user: { id: '1', email: 'ops@astyrz.com', role: 'admin', status: 'active', display_name: 'Nadia Ops', company: 'Astyrz Ltd', plan_id: 'p1', totp_enabled: true, email_verified: true, last_login_at: now, created_at: now },
+  user: { id: '1', email: 'demo1@example.com', role: 'admin', status: 'active', display_name: 'Demo Admin', company: 'Example Hosting', plan_id: 'p1', totp_enabled: true, email_verified: true, last_login_at: now, created_at: now },
   permissions: ['*'],
   plan: { id: 'p1', slug: 'growth', name: 'Growth', cpu_cores: 16, ram_mib: 32768, disk_gib: 400, bandwidth_mbps: 1000, ipv4_count: 4, ipv6_count: 1, max_vms: 12, snapshot_limit: 10, backup_limit: 10, price_cents: 4900, currency: 'EUR', is_active: true },
   csrf_token: 't',
 }
-const vm = (i, name) => ({ id: '11111111-2222-3333-4444-55555555555' + i, vmid: 100 + i, name, hostname: name, node: i % 2 ? 'node-b' : 'node-a', state: i === 2 ? 'stopped' : 'running', vcpus: 4, memory_mib: 8192, disk_gib: 80, ostemplate: 'debian-12-bookworm-cloud', created_at: now, owner_email: 'ops@astyrz.com' })
+const vm = (i, name) => ({ id: '11111111-2222-3333-4444-55555555555' + i, vmid: 100 + i, name, hostname: name, node: i % 2 ? 'node-b' : 'node-a', state: i === 2 ? 'stopped' : 'running', vcpus: 4, memory_mib: 8192, disk_gib: 80, ostemplate: 'debian-12-bookworm-cloud', created_at: now, owner_email: 'demo2@example.com' })
 const vms = [vm(1, 'edge-berlin-01'), vm(2, 'web-fra-02'), vm(3, 'db-ams-01'), vm(4, 'staging-ams-01')]
 const detail = (v) => ({
   vm: v,
   live: { state: v.state, uptime_secs: 36000, mem_bytes: 4e9, max_mem_bytes: 8e9, cpu_fraction: 0.22, cpus: 4 },
   allocation: { vcpus: v.vcpus, memory_mib: v.memory_mib, disk_gib: v.disk_gib },
-  owner_email: 'ops@astyrz.com',
+  owner_email: 'demo3@example.com',
   config: { name: v.name, cores: 4, sockets: 1, total_vcpus: 4, memory_mib: 8192, ostype: 'l26', machine: 'q35', bios: 'ovmf' },
   network: [{ id: 'n1', address: '10.0.0.5', prefix_len: 24, family: 4, is_primary: true, gateway: '10.0.0.1', rdns: null }],
   operations: [],
@@ -43,7 +43,7 @@ const dash = {
 }
 const invoices = [{ id: 'i1', number: 'AST-2026-00001', status: 'paid', currency: 'EUR', subtotal_cents: 4900, tax_rate_bp: 1900, tax_cents: 931, total_cents: 5831, amount_paid_cents: 5831, issued_at: now, due_at: now, paid_at: now, notes: null }]
 const ticket = { id: 't1', subject: 'Firewall rule not applied', status: 'open', priority: 'normal', department: 'technical', created_at: now, updated_at: now, server_name: 'edge-berlin-01' }
-const customer = { id: 'c1', email: 'customer@example.com', role: 'customer', status: 'active', display_name: 'Jane Customer', plan_id: 'p1', totp_enabled: false, email_verified: true, last_login_at: now, created_at: now }
+const customer = { id: 'c1', email: 'demo4@example.com', role: 'customer', status: 'active', display_name: 'Demo Customer', plan_id: 'p1', totp_enabled: false, email_verified: true, last_login_at: now, created_at: now }
 
 const routes = {
   '/api/v1/me': me,
@@ -65,7 +65,7 @@ const routes = {
     vms: { total: 24, running: 18, unassigned: 2, allocated_cores: 96, allocated_mem_mib: 196608, allocated_disk_gib: 3200 },
     customers: 12,
   },
-  '/api/v1/admin/customers': { customers: [customer, { ...customer, id: 'c2', email: 'admin@astyrz.com', role: 'admin', display_name: 'Ops Admin' }] },
+  '/api/v1/admin/customers': { customers: [customer, { ...customer, id: 'c2', email: 'demo5@example.com', role: 'admin', display_name: 'Ops Admin' }] },
   '/api/v1/admin/plans': { plans: [me.plan] },
   '/api/v1/admin/nodes': { nodes: [{ id: 'n1', name: 'node-a', api_url: 'https://10.0.0.2:8006', status: 'online', enabled: true, tls_verify: true, pve_version: '8.2.4', last_seen_at: now, cpu_cores: 64, memory_bytes: 2.7e11 }] },
   '/api/v1/admin/vms': { vms },

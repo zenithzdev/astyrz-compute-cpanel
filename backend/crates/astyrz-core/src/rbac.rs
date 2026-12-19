@@ -42,6 +42,7 @@ impl Role {
             Role::Customer => matches!(
                 perm,
                 VmRead
+                    | VmCredentials
                     | VmPower
                     | VmConsole
                     | VmSnapshot
@@ -64,6 +65,7 @@ impl Role {
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     VmRead,
+    VmCredentials,
     VmPower,
     VmConsole,
     VmSnapshot,
@@ -94,6 +96,7 @@ impl Permission {
     pub fn as_str(self) -> &'static str {
         match self {
             Permission::VmRead => "vm:read",
+            Permission::VmCredentials => "vm:credentials",
             Permission::VmPower => "vm:power",
             Permission::VmConsole => "vm:console",
             Permission::VmSnapshot => "vm:snapshot",

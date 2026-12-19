@@ -30,14 +30,20 @@ return {current, ttl}
 
 pub struct RateLimiter {
     redis: Option<ConnectionManager>,
-    fallback: Mutex<HashMap<String, (u32, Instant)>>,
+    fallback: Mutex<Local>,
+}
+
+#[derive(Default)]
+struct Local {
+    entries: HashMap<String, (u32, Instant)>,
+    sweep_after: Option<Instant>,
 }
 
 impl RateLimiter {
     pub fn new(redis: Option<ConnectionManager>) -> Self {
         Self {
             redis,
-            fallback: Mutex::new(HashMap::new()),
+            fallback: Mutex::new(Local::default()),
         }
     }
 
@@ -67,7 +73,7 @@ impl RateLimiter {
                 Ok((count, ttl_ms)) => {
                     let count = count.max(0) as u32;
                     let retry = if ttl_ms > 0 {
-                        (ttl_ms as u64 + 999) / 1000
+                        (ttl_ms as u64).div_ceil(1000)
                     } else {
                         1
                     };
@@ -93,21 +99,37 @@ impl RateLimiter {
             // A poisoned mutex here must not take the API down; treat as allowed-once.
             Err(poisoned) => poisoned.into_inner(),
         };
-        // Opportunistic cleanup so the map cannot grow without bound.
-        if map.len() > 10_000 {
-            map.retain(|_, (_, start)| now.duration_since(*start) < window);
+        // Each bucket has its own deadline. A short API window must never evict a
+        // longer login or reset window. Bound both the sweep frequency and memory.
+        if map.sweep_after.is_none_or(|deadline| now >= deadline) {
+            map.entries.retain(|_, (_, deadline)| now < *deadline);
+            map.sweep_after = Some(now + Duration::from_secs(30));
         }
-        let entry = map.entry(key.to_string()).or_insert((0, now));
-        if now.duration_since(entry.1) >= window {
-            *entry = (0, now);
+        if map.entries.len() >= 65_536 && !map.entries.contains_key(key) {
+            return RateLimitDecision {
+                allowed: false,
+                remaining: 0,
+                retry_after_secs: 30,
+                degraded: true,
+            };
+        }
+        let entry = map
+            .entries
+            .entry(key.to_string())
+            .or_insert((0, now + window));
+        if now >= entry.1 {
+            *entry = (0, now + window);
         }
         entry.0 = entry.0.saturating_add(1);
         let count = entry.0;
-        let elapsed = now.duration_since(entry.1);
+        let remaining = entry.1.saturating_duration_since(now);
         RateLimitDecision {
             allowed: count <= limit,
             remaining: limit.saturating_sub(count),
-            retry_after_secs: window.saturating_sub(elapsed).as_secs().max(1),
+            retry_after_secs: remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .max(1),
             degraded: true,
         }
     }

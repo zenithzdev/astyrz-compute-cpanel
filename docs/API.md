@@ -1,7 +1,7 @@
 # Astyrz Compute API v1
 
 Base: `https://panel.example.com/api/v1` · JSON only · `Authorization: Bearer …` or session
-cookie + `X-Astyrz-CSRF`.
+cookie + `X-CSRF-Token`.
 
 ## Conventions
 
@@ -26,7 +26,7 @@ cookie + `X-Astyrz-CSRF`.
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/auth/login` | `{email,password}` → sets `__Host-astyrz_sid`; 429 after 6 fails |
+| POST | `/auth/login` | `{email,password}` → sets `astyrz_session`; 429 after 8 failures |
 | POST | `/auth/logout` | revokes session server-side |
 | GET | `/me` | `{id,email,name,role,created_at}` |
 | GET | `/account/security` | sessions list, API keys (never the secret) |

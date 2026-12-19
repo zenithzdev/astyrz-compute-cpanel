@@ -108,7 +108,7 @@ pub async fn succeed(
     let r = sqlx::query(
         "update jobs set status = 'succeeded', finished_at = now(), updated_at = now(),
                 result = $3, lease_owner = null, lease_expires_at = null, last_error = null
-         where id = $1 and status = 'running' and lease_owner = $2",
+         where id = $1 and status = 'running' and lease_owner = $2 and lease_expires_at > now()",
     )
     .bind(id)
     .bind(worker)
@@ -132,10 +132,10 @@ pub async fn fail(
              last_error = $3,
              status = case when attempts >= max_attempts then 'failed' else 'pending' end,
              run_at = case when attempts >= max_attempts then run_at
-                           else now() + make_interval(secs => least($4 * power(2, attempts)::bigint, 3600)) end,
+                            else now() + make_interval(secs => least($4::float8 * power(2::float8, least(attempts,12)), 3600)) end,
              finished_at = case when attempts >= max_attempts then now() else null end,
              lease_owner = null, lease_expires_at = null, updated_at = now()
-         where id = $1 and status = 'running' and lease_owner = $2
+         where id = $1 and status = 'running' and lease_owner = $2 and lease_expires_at > now()
          returning status",
     )
     .bind(id)
@@ -163,7 +163,7 @@ pub async fn cancel(pool: &PgPool, id: Uuid) -> Result<bool, StoreError> {
 /// After a cancel, a worker's success/fail call is refused; this tells it to stop quietly.
 pub async fn still_leased(pool: &PgPool, id: Uuid, worker: &str) -> Result<bool, StoreError> {
     let ok: Option<bool> = sqlx::query_scalar(
-        "select true from jobs where id = $1 and status = 'running' and lease_owner = $2",
+        "select true from jobs where id = $1 and status = 'running' and lease_owner = $2 and lease_expires_at > now()",
     )
     .bind(id)
     .bind(worker)
@@ -180,7 +180,7 @@ pub async fn extend_lease(
 ) -> Result<bool, StoreError> {
     let r = sqlx::query(
         "update jobs set lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-         where id = $1 and status = 'running' and lease_owner = $2",
+         where id = $1 and status = 'running' and lease_owner = $2 and lease_expires_at > now()",
     )
     .bind(id)
     .bind(worker)
@@ -295,26 +295,83 @@ pub async fn summary(pool: &PgPool) -> Result<Value, StoreError> {
     }))
 }
 
-/// Due schedules are advanced and returned; the caller enqueues one job per entry.
-pub async fn due_schedules(pool: &PgPool) -> Result<Vec<JobSchedule>, StoreError> {
-    let rows: Vec<(Uuid, String, i32, bool, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "update job_schedules set last_enqueued_at = now()
-         where enabled and (last_enqueued_at is null
-                            or last_enqueued_at < now() - make_interval(secs => interval_seconds))
-         returning id, kind, interval_seconds, enabled, last_enqueued_at",
+/// Never advance a schedule without also durably queuing its work.
+pub async fn enqueue_due(pool: &PgPool) -> Result<u64, StoreError> {
+    let r = sqlx::query(
+        "with due as (
+        update job_schedules set last_enqueued_at=now()
+        where enabled and interval_seconds>0 and (last_enqueued_at is null
+            or last_enqueued_at<now()-make_interval(secs=>interval_seconds))
+        returning kind, payload, interval_seconds)
+        insert into jobs(kind,payload,idempotency_key,max_attempts,priority)
+        select kind,payload || jsonb_build_object('scheduled',true),
+            kind || ':' || floor(extract(epoch from now())/interval_seconds)::bigint,3,200 from due
+        on conflict (idempotency_key) where idempotency_key is not null do nothing",
     )
-    .fetch_all(pool)
+    .execute(pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, kind, interval_seconds, enabled, last)| JobSchedule {
-            id,
-            kind,
-            interval_seconds: interval_seconds as i64,
-            enabled,
-            last_enqueued_at: last,
-        })
-        .collect())
+    Ok(r.rows_affected())
+}
+
+/// Recurring VM actions are opt-in. Only dispatch in the selected wall-clock
+/// minute; never catch up a missed shutdown after an outage. The local date key
+/// also prevents duplicate execution when daylight saving time ends.
+pub async fn enqueue_vm_due(pool: &PgPool, power: bool, backup: bool) -> Result<u64, StoreError> {
+    if !power && !backup {
+        return Ok(0);
+    }
+    let r=sqlx::query("with due as (
+        select s.id,s.vm_id,s.created_by,s.kind,v.customer_id,v.node_id,
+               (now() at time zone z.name)::date as local_day
+        from vm_schedules s join vms v on v.id=s.vm_id
+          join users u on u.id=s.created_by and u.status='active' and (u.role='admin' or u.id=v.customer_id)
+          join pg_timezone_names z on z.name=s.timezone
+        where s.enabled and (case when s.kind='backup' then $2 else $1 end)
+          and s.time_of_day=to_char(now() at time zone z.name,'HH24:MI')
+          and (s.weekday is null or s.weekday=extract(dow from now() at time zone z.name))
+          and (s.last_run_at is null or (s.last_run_at at time zone z.name)::date < (now() at time zone z.name)::date)
+          and s.created_at<date_trunc('minute',now())
+        order by s.id limit 100 for update of s skip locked),
+        queued as (insert into jobs(kind,payload,idempotency_key,created_by,max_attempts,priority)
+          select case when kind='backup' then 'backup.scheduled' else 'vm.scheduled_power' end,
+              jsonb_build_object('vm_id',vm_id,'action',kind,'customer_id',customer_id,'node_id',node_id,
+                   'schedule_id',id,'due_at',now()),
+              'vm-schedule:'||id||':'||local_day,created_by,3,100 from due
+          on conflict (idempotency_key) where idempotency_key is not null do nothing returning payload)
+        update vm_schedules s set last_run_at=now(),last_status='queued'
+          from queued q where s.id=(q.payload->>'schedule_id')::uuid")
+        .bind(power).bind(backup).execute(pool).await?;
+    Ok(r.rows_affected())
+}
+
+/// Recheck owner, creator and policy at dispatch, including retries after a crash.
+pub async fn schedule_authorized(pool: &PgPool, job: Uuid) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(
+        "select exists(select from jobs j
+        join users u on u.id=j.created_by and u.status='active'
+        join vms v on v.id=(j.payload->>'vm_id')::uuid
+        left join vm_schedules s on s.id=(j.payload->>'schedule_id')::uuid and s.vm_id=v.id
+        where j.id=$1 and j.status='running' and j.lease_expires_at>now()
+         and (u.role='admin' or u.id=v.customer_id)
+         and coalesce((j.payload->>'due_at')::timestamptz,j.run_at)>now()-interval '5 minutes'
+         and j.payload->'customer_id'=coalesce(to_jsonb(v.customer_id),'null'::jsonb)
+         and j.payload->'node_id'=to_jsonb(v.node_id)
+         and (case when j.payload ? 'schedule_id' then
+            s.enabled and s.created_by=u.id and s.kind=j.payload->>'action'
+            and s.last_run_at=(j.payload->>'due_at')::timestamptz
+            and s.last_run_at>now()-interval '5 minutes'
+         else u.role='admin' end))",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn record_dispatch(pool: &PgPool, job: Uuid, status: &str) -> Result<(), StoreError> {
+    sqlx::query("update vm_schedules s set last_status=$2 from jobs j where j.id=$1
+        and s.id=(j.payload->>'schedule_id')::uuid and s.last_run_at=(j.payload->>'due_at')::timestamptz")
+        .bind(job).bind(status).execute(pool).await?;
+    Ok(())
 }
 
 pub async fn schedules(pool: &PgPool) -> Result<Vec<Value>, StoreError> {

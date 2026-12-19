@@ -111,9 +111,9 @@ impl ApiError {
         .with_details(json!({ "retry_after_secs": retry_after }))
     }
 
-    pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
-        // The caller logs; this message stays generic.
-        tracing::error!(error = %err, context, "internal error");
+    pub fn internal(context: &str, _err: impl std::fmt::Display) -> Self {
+        // SQL error details and upstream bodies can contain credentials or user input.
+        tracing::error!(context, "internal error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL",
@@ -124,6 +124,10 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let retry = self
+            .details
+            .as_ref()
+            .and_then(|d| d["retry_after_secs"].as_u64());
         let body = ErrorBody {
             error: ErrorInner {
                 code: self.code,
@@ -131,7 +135,12 @@ impl IntoResponse for ApiError {
                 details: self.details,
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut res = (self.status, Json(body)).into_response();
+        if let Some(seconds) = retry {
+            res.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.max(1).into());
+        }
+        res
     }
 }
 
@@ -139,8 +148,24 @@ impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::NotFound { .. } => ApiError::not_found(),
-            StoreError::Conflict(m) | StoreError::Busy(m) => ApiError::conflict(m),
-            StoreError::Quota(m) => ApiError::new(StatusCode::PAYMENT_REQUIRED, "QUOTA", m),
+            StoreError::RequestExists => ApiError::new(
+                StatusCode::CONFLICT,
+                "REQUEST_EXISTS",
+                "A request of this kind is already waiting for review.",
+            ),
+            StoreError::PoolExhausted => ApiError::new(
+                StatusCode::CONFLICT,
+                "POOL_EXHAUSTED",
+                "There are not enough free addresses in that range.",
+            ),
+            StoreError::Conflict(m) | StoreError::Busy(m) => {
+                // Store conflict strings are deliberately authored as stable, user-facing
+                // messages. Database/provider failures are handled by the arms below.
+                ApiError::conflict(m)
+            }
+            StoreError::Quota(v) => {
+                ApiError::new(StatusCode::PAYMENT_REQUIRED, v.code(), v.message())
+            }
             StoreError::Decode(m) => ApiError::internal("store decode", m),
             other => {
                 if other.is_active_operation_conflict() {
@@ -156,10 +181,10 @@ impl From<StoreError> for ApiError {
 impl From<ProviderError> for ApiError {
     fn from(e: ProviderError) -> Self {
         if e.is_state_conflict() {
-            return ApiError::conflict(e.to_string());
+            return ApiError::conflict("The server is already in the requested state.");
         }
         let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
-        ApiError::new(status, e.code(), e.to_string())
+        ApiError::new(status, e.code(), e.public_message())
     }
 }
 
@@ -178,36 +203,36 @@ impl From<astyrz_discord::DiscordError> for ApiError {
                 "DISCORD_NOT_CONFIGURED",
                 "Discord integration is not configured on this panel.",
             ),
-            D::Conflict(message) => ApiError::conflict(message),
+            D::Conflict(_) => {
+                ApiError::conflict("Discord operation conflicts with its current state.")
+            }
             D::InvalidGrant | D::Unauthorized => ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "DISCORD_REAUTHORIZE",
                 "Discord authorization is no longer valid. Reconnect your Discord account.",
             ),
-            D::Forbidden(message) => ApiError::new(
+            D::Forbidden(_) => ApiError::new(
                 StatusCode::FORBIDDEN,
                 "DISCORD_FORBIDDEN",
-                format!("Discord denied the operation: {message}"),
+                "Discord denied the operation.",
             ),
             D::NotFound => ApiError::new(
                 StatusCode::NOT_FOUND,
                 "DISCORD_NOT_FOUND",
                 "Discord could not find that guild, member or invite.",
             ),
-            D::RateLimited {
-                retry_after_ms, ..
-            } => ApiError::new(
+            D::RateLimited { retry_after_ms, .. } => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "DISCORD_RATE_LIMITED",
                 "Discord is rate limiting this panel. Try again shortly.",
             )
-            .with_details(json!({ "retry_after_secs": (retry_after_ms + 999) / 1000 })),
-            D::Api { status, message, .. } => {
+            .with_details(json!({ "retry_after_secs": retry_after_ms.div_ceil(1000) })),
+            D::Api { status, .. } => {
                 tracing::warn!(status, "Discord API error");
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,
                     "DISCORD_API_ERROR",
-                    format!("Discord rejected the request: {message}"),
+                    "Discord rejected the request.",
                 )
             }
             D::Transport => ApiError::new(
@@ -224,5 +249,44 @@ impl From<astyrz_discord::DiscordError> for ApiError {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiError;
+    use astyrz_proxmox::ProviderError;
+
+    #[test]
+    fn provider_details_never_cross_the_api_boundary() {
+        let secret = "provider-response-with-sensitive-detail";
+        let error = ApiError::from(ProviderError::Unsupported(secret.into()));
+        assert!(!error.message.contains(secret));
+        assert_eq!(
+            error.message,
+            "That operation is not supported on this node."
+        );
+    }
+
+    #[test]
+    fn provider_state_conflicts_use_a_generic_message() {
+        let error = ApiError::from(ProviderError::Api {
+            status: 400,
+            message: "already running; token=do-not-return".into(),
+        });
+        assert_eq!(error.code, "CONFLICT");
+        assert!(!error.message.contains("token"));
+    }
+
+    #[test]
+    fn discord_upstream_messages_never_cross_the_api_boundary() {
+        let error = ApiError::from(astyrz_discord::DiscordError::Api {
+            status: 500,
+            code: 42,
+            message: "provider body with a secret".into(),
+        });
+        assert!(!error.message.contains("provider body"));
+        assert!(!error.message.contains("secret"));
+        assert_eq!(error.message, "Discord rejected the request.");
     }
 }

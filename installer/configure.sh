@@ -51,9 +51,17 @@ DB_NAME="$(state_get DB_NAME)"; DB_NAME="${DB_NAME:-$DEFAULT_DB_NAME}"
 DB_USER="$(state_get DB_USER)"; DB_USER="${DB_USER:-$DEFAULT_DB_USER}"
 [[ -f "${CONFIG_DIR}/db.pass" ]] || die "missing ${CONFIG_DIR}/db.pass (database password)"
 DB_PASS="$(cat "${CONFIG_DIR}/db.pass")"
+validate_hostname "${DOMAIN}" "domain"
+validate_port "${PORT}" "API port"
+validate_pg_identifier "${DB_NAME}" "database name"
+validate_pg_identifier "${DB_USER}" "database role"
+[[ "${DB_PASS}" =~ ^[A-Fa-f0-9]{32,128}$ ]] ||
+  die "${CONFIG_DIR}/db.pass is not a valid installer-generated secret"
+if [[ -n "${EMAIL}" ]]; then validate_email "${EMAIL}" "certificate email"; fi
 
 if (( WANT_TLS )); then PUBLIC_URL="https://${DOMAIN}"; COOKIE_SECURE=1; else
   PUBLIC_URL="http://${DOMAIN}"; COOKIE_SECURE=0; fi
+validate_public_url "${PUBLIC_URL}"
 
 if (( SHOW )); then
   printf 'domain        %s\n' "${DOMAIN}"
@@ -66,11 +74,20 @@ if (( SHOW )); then
   exit 0
 fi
 
+guard_managed_path "${SERVICE_FILE}"
+guard_managed_path "${NGINX_SITE}"
+guard_managed_path "$(dirname -- "${NGINX_LINK}")"
+if [[ -e "${NGINX_LINK}" || -L "${NGINX_LINK}" ]]; then
+  [[ -L "${NGINX_LINK}" && "$(readlink -f -- "${NGINX_LINK}")" == "${NGINX_SITE}" ]] ||
+    die "${NGINX_LINK} is not the installer-managed site; refusing to replace it"
+fi
+
 # ---------------------------------------------------------------- environment file
 step "Writing ${ENV_FILE}"
 install -d -m 0750 -o root -g "${APP_GROUP}" "${CONFIG_DIR}"
 umask 077
-cat > "${ENV_FILE}" <<EOF
+write_environment() {
+  cat > "${ENV_FILE}" <<EOF
 # Managed by installer/configure.sh — regenerated on every configure run.
 # Values here are installation secrets: keep the file 0640 root:${APP_GROUP}.
 DATABASE_URL=postgres://$(urlencode "${DB_USER}"):$(urlencode "${DB_PASS}")@127.0.0.1:5432/${DB_NAME}
@@ -88,6 +105,8 @@ ASTYRZ_RATE_LIMIT_AUTH_PER_MIN=30
 ASTYRZ_LOG_JSON=1
 RUST_LOG=info,astyrz_api=info
 EOF
+}
+write_environment
 chown root:"${APP_GROUP}" "${ENV_FILE}"
 chmod 0640 "${ENV_FILE}"
 ok "environment written (0640 root:${APP_GROUP})"
@@ -119,8 +138,7 @@ if (( WANT_NGINX )); then
     "${HERE}/lib/nginx.conf.in" > "${NGINX_SITE}"
   chmod 0644 "${NGINX_SITE}"
   ln -sfn "${NGINX_SITE}" "${NGINX_LINK}"
-  # Do not fight a default server block that already claims port 80.
-  rm -f /etc/nginx/sites-enabled/default
+  # Leave unrelated/default server blocks untouched; nginx selects this exact server_name.
   nginx -t >/dev/null 2>&1 || die "nginx configuration test failed; nothing was reloaded"
   systemctl enable --quiet nginx
   systemctl reload nginx 2>/dev/null || systemctl start nginx
@@ -129,13 +147,23 @@ if (( WANT_NGINX )); then
   if (( WANT_TLS )) && [[ -n "${EMAIL}" ]]; then
     step "Requesting a TLS certificate for ${DOMAIN}"
     if ! have certbot; then apt_refresh; apt_install certbot python3-certbot-nginx; fi
+    CERTBOT_LOG="$(mktemp "${TMPDIR:-/tmp}/astyrz-certbot.XXXXXX")"
+    chmod 0600 "${CERTBOT_LOG}"
     if certbot --nginx -d "${DOMAIN}" --non-interactive --agree-tos -m "${EMAIL}" --redirect \
-        >/tmp/astyrz-certbot.log 2>&1; then
+        >"${CERTBOT_LOG}" 2>&1; then
+      rm -f -- "${CERTBOT_LOG}"
       ok "certificate installed; https enabled with redirect"
       state_set TLS 1
     else
-      warn "certbot failed (see /tmp/astyrz-certbot.log); the panel stays on http for now"
+      rm -f -- "${CERTBOT_LOG}"
+      warn "certbot failed; falling back to http so the session cookie remains usable"
       warn "DNS for ${DOMAIN} must point at this server before a certificate can be issued"
+      PUBLIC_URL="http://${DOMAIN}"
+      COOKIE_SECURE=0
+      write_environment
+      chown root:"${APP_GROUP}" "${ENV_FILE}"
+      chmod 0640 "${ENV_FILE}"
+      state_set PUBLIC_URL "${PUBLIC_URL}"
       state_set TLS 0
     fi
   else

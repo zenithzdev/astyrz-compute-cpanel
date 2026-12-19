@@ -1,44 +1,69 @@
-import { useState } from 'react'
+import { Component, lazy, Suspense, useState, type ReactNode } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
-import { AppShell } from './Layout'
 import { SessionProvider, useSession } from './lib/session'
-import { AccountPage } from './pages/account'
-import { AdminPage } from './pages/admin'
 import { AuthPage } from './pages/auth'
-import { ForgotPasswordPage, ResetPasswordPage } from './pages/password-reset'
-import { DashboardPage, ServersPage } from './pages/dashboard'
-import { ToastHost } from './ui'
-import { ServerLayout } from './pages/server/ServerLayout'
-import { ActivitySection, HardwareSection, MonitoringSection, OverviewSection, StorageSection } from './pages/server/sections-core'
-import { ConsoleSection } from './pages/server/sections-console'
-import {
-  CredentialsSection,
-  DnsSection,
-  HostnameSection,
-  SettingsSection,
-  SshKeysSection,
-} from './pages/server/sections-access'
-import { IsoSection, PowerSection, ReinstallSection, RescueSection } from './pages/server/sections-ops'
-import {
-  BackupsSection,
-  FirewallSection,
-  NetworkingSection,
-  SchedulesSection,
-  SnapshotsSection,
-} from './pages/server/sections-net'
+import { ForgotPasswordPage, ResetPasswordPage, VerifyEmailPage } from './pages/password-reset'
+import { ToastHost, Button, Badge } from './ui'
 import { NotFoundPage } from './pages/notfound'
-import { SupportPage } from './pages/support'
-import { BillingPage } from './pages/billing'
 import { Card, ErrorNote, PageHeader, Skeleton } from './ui'
 import { api, fmt, type Operation } from './lib/api'
-import { useEffect } from 'react'
+import { usePoll } from './lib/poll'
+
+const AppShell = lazy(() => import('./Layout').then(m => ({ default: m.AppShell })))
+const AccountPage = lazy(() => import('./pages/account').then(m => ({ default: m.AccountPage })))
+const AdminPage = lazy(() => import('./pages/admin').then(m => ({ default: m.AdminPage })))
+const SupportPage = lazy(() => import('./pages/support').then(m => ({ default: m.SupportPage })))
+const BillingPage = lazy(() => import('./pages/billing').then(m => ({ default: m.BillingPage })))
+const DashboardPage = lazy(() => import('./pages/dashboard').then(m => ({ default: m.DashboardPage })))
+const ServersPage = lazy(() => import('./pages/dashboard').then(m => ({ default: m.ServersPage })))
+const ServerLayout = lazy(() => import('./pages/server/ServerLayout').then(m => ({ default: m.ServerLayout })))
+const ConsoleSection = lazy(() => import('./pages/server/sections-console').then(m => ({ default: m.ConsoleSection })))
+const core = () => import('./pages/server/sections-core')
+const access = () => import('./pages/server/sections-access')
+const ops = () => import('./pages/server/sections-ops')
+const network = () => import('./pages/server/sections-net')
+const OverviewSection = lazy(() => core().then(m => ({ default: m.OverviewSection })))
+const HardwareSection = lazy(() => core().then(m => ({ default: m.HardwareSection })))
+const MonitoringSection = lazy(() => core().then(m => ({ default: m.MonitoringSection })))
+const StorageSection = lazy(() => core().then(m => ({ default: m.StorageSection })))
+const ActivitySection = lazy(() => core().then(m => ({ default: m.ActivitySection })))
+const CredentialsSection = lazy(() => access().then(m => ({ default: m.CredentialsSection })))
+const DnsSection = lazy(() => access().then(m => ({ default: m.DnsSection })))
+const HostnameSection = lazy(() => access().then(m => ({ default: m.HostnameSection })))
+const SettingsSection = lazy(() => access().then(m => ({ default: m.SettingsSection })))
+const SshKeysSection = lazy(() => access().then(m => ({ default: m.SshKeysSection })))
+const IsoSection = lazy(() => ops().then(m => ({ default: m.IsoSection })))
+const PowerSection = lazy(() => ops().then(m => ({ default: m.PowerSection })))
+const ReinstallSection = lazy(() => ops().then(m => ({ default: m.ReinstallSection })))
+const RescueSection = lazy(() => ops().then(m => ({ default: m.RescueSection })))
+const BackupsSection = lazy(() => network().then(m => ({ default: m.BackupsSection })))
+const FirewallSection = lazy(() => network().then(m => ({ default: m.FirewallSection })))
+const NetworkingSection = lazy(() => network().then(m => ({ default: m.NetworkingSection })))
+const SchedulesSection = lazy(() => network().then(m => ({ default: m.SchedulesSection })))
+const SnapshotsSection = lazy(() => network().then(m => ({ default: m.SnapshotsSection })))
+
+class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    return this.state.failed ? (
+      <main className="mx-auto max-w-md space-y-4 px-5 py-16">
+        <ErrorNote>This page could not load. Check your connection and reload the panel.</ErrorNote>
+        <Button onClick={() => window.location.reload()}>Reload panel</Button>
+      </main>
+    ) : this.props.children
+  }
+}
 
 export default function App() {
   return (
     <SessionProvider>
       <BrowserRouter>
         <ToastHost />
+        <PageBoundary>
+        <Suspense fallback={<Loading />}>
         <Routes>
+          <Route path="/verify-email" element={<VerifyEmailPage />} />
           <Route path="/login" element={<PublicOnly><AuthPage /></PublicOnly>} />
           <Route
             path="/forgot-password"
@@ -46,7 +71,7 @@ export default function App() {
           />
           <Route
             path="/reset-password"
-            element={<PublicOnly><ResetPasswordPage /></PublicOnly>}
+            element={<ResetPasswordPage />}
           />
           <Route element={<Protected><AppShell /></Protected>}>
             <Route path="/" element={<DashboardPage />} />
@@ -81,6 +106,8 @@ export default function App() {
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>
+        </Suspense>
+        </PageBoundary>
       </BrowserRouter>
     </SessionProvider>
   )
@@ -88,7 +115,7 @@ export default function App() {
 
 function Loading() {
   return (
-    <div className="relative z-10 mx-auto flex min-h-screen max-w-md flex-col justify-center gap-3 px-6">
+    <div role="status" aria-label="Loading panel" className="relative z-10 mx-auto flex min-h-screen max-w-md flex-col justify-center gap-3 px-6">
       <Skeleton className="h-8 w-40" />
       <Skeleton className="h-24" />
     </div>
@@ -119,27 +146,29 @@ function AdminOnly({ children }: { children: React.ReactNode }) {
 function ActivityPage() {
   const [ops, setOps] = useState<Operation[] | null>(null)
   const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    api
-      .get<{ operations: Operation[] }>('/operations')
-      .then((d) => {
-        setOps(d.operations)
-        setError(null)
-      })
-      .catch((e) => {
-        setOps([])
-        setError(e instanceof Error ? e.message : 'Could not load operations')
-      })
-  }, [])
+  const [page, setPage] = useState(0)
+  const [retry, setRetry] = useState(0)
+  const pageSize = 20
+  usePoll(async (signal) => {
+    try {
+      const data = await api.get<{ operations: Operation[] }>(`/operations?limit=${pageSize + 1}&offset=${page * pageSize}`, signal)
+      if (signal.aborted) return
+      setOps(data.operations)
+      setError(null)
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : 'Could not load operations')
+    }
+  }, 20000, true, `${page}:${retry}`)
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Activity"
         subtitle="Power actions, snapshots, backups and reinstall tasks recorded across your account."
+        actions={<Button onClick={() => setRetry(x => x + 1)}>Refresh</Button>}
       />
       {error && <ErrorNote>{error}</ErrorNote>}
-      <Card padded={false}>
+      {(!error || ops) && <Card padded={false}>
         {!ops ? (
           <div className="space-y-2 p-5">
             <Skeleton className="h-6" />
@@ -151,15 +180,26 @@ function ActivityPage() {
           </div>
         ) : (
           <div className="divide-y divide-line/80">
-            {ops.map((o) => (
-              <div key={o.id} className="flex items-center justify-between gap-3 px-5 py-2.5">
-                <span className="min-w-0 truncate font-mono text-[13.5px] text-ink">{o.kind}</span>
-                <span className="shrink-0 text-[13px] text-dim">{fmt.date(o.created_at)}</span>
+            {ops.slice(0, pageSize).map((o) => (
+              <div key={o.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+                <div className="min-w-0">
+                  <div className="font-medium capitalize text-ink">{o.kind.replace(/[._]/g, ' ')}</div>
+                  <time dateTime={o.created_at} className="text-[12px] text-dim">{fmt.date(o.created_at)}</time>
+                  {o.state === 'failed' && o.error_message && <p className="mt-1 break-words text-[13px] text-bad">{o.error_message}</p>}
+                </div>
+                <Badge tone={o.state === 'failed' ? 'bad' : o.state === 'succeeded' ? 'ok' : 'neutral'}>{o.state}</Badge>
               </div>
             ))}
           </div>
         )}
-      </Card>
+      </Card>}
+      {(page > 0 || (ops?.length ?? 0) > pageSize) && (
+        <nav aria-label="Activity pages" className="flex items-center justify-between gap-3">
+          <Button disabled={!page} onClick={() => { setOps(null); setPage(page - 1) }}>Previous</Button>
+          <span className="text-muted">Page {page + 1}</span>
+          <Button disabled={!ops || ops.length <= pageSize} onClick={() => { setOps(null); setPage(page + 1) }}>Next</Button>
+        </nav>
+      )}
     </div>
   )
 }

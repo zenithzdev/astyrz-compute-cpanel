@@ -1,4 +1,3 @@
-import { motion } from 'framer-motion'
 import {
   Activity,
   ArrowRight,
@@ -8,6 +7,7 @@ import {
   MemoryStick,
   Play,
   RotateCcw,
+  Search,
   Server as ServerIcon,
   Terminal,
 } from 'lucide-react'
@@ -16,13 +16,15 @@ import { Link } from 'react-router-dom'
 import { api, fmt, type Dashboard, type Operation, type Vm, type VmList } from '../lib/api'
 import { usePoll } from '../lib/poll'
 import { useSession } from '../lib/session'
-import { osLabel, uptimeLabel, useVmExtras } from '../lib/vm-extras'
+import { osLabel, uptimeLabel } from '../lib/vm-extras'
 import {
   Badge,
   Button,
   Card,
   EmptyState,
   ErrorNote,
+  Input,
+  Modal,
   Meter,
   PageHeader,
   SectionTitle,
@@ -54,6 +56,8 @@ type AdminOverviewLite = {
   vms: {
     total: number
     running: number
+    stopped: number
+    paused: number
     unassigned: number
     allocated_cores: number
     allocated_mem_mib: number
@@ -72,36 +76,25 @@ export function DashboardPage() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [version, setVersion] = useState(0)
-  const extras = useVmExtras(vms, 8, version)
 
-  useEffect(() => {
-    let alive = true
-    const load = async () => {
-      try {
-        const [d, list, ov] = await Promise.all([
-          api.get<Dashboard>('/dashboard'),
-          api.get<VmList>(`/vms?scope=${scope}&limit=8`),
-          isAdmin
-            ? api.get<AdminOverviewLite>('/admin/overview').catch(() => null)
-            : Promise.resolve(null),
-        ])
-        if (!alive) return
-        setData(d)
-        setVms(list.vms)
-        setAdminOverview(ov)
-        setError(null)
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : 'Failed to load the dashboard')
-      }
+  usePoll(async (signal) => {
+    try {
+      const [d, list, ov] = await Promise.all([
+        api.get<Dashboard>('/dashboard', signal),
+        api.get<VmList>(`/vms?scope=${scope}&limit=8`, signal),
+        isAdmin
+          ? api.get<AdminOverviewLite>('/admin/overview', signal)
+          : Promise.resolve(null),
+      ])
+      if (signal.aborted) return
+      setData(d)
+      setVms(list.vms)
+      setAdminOverview(ov)
+      setError(null)
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : 'Failed to load the dashboard')
     }
-    void load()
-    return () => {
-      alive = false
-    }
-  }, [scope, version, isAdmin])
-
-  // Live server state without a manual refresh; paused automatically on hidden tabs.
-  usePoll(() => setVersion((v) => v + 1), 6000)
+  }, 15000, true, `${scope}:${version}`)
 
   async function power(vm: Vm, action: 'start' | 'shutdown' | 'reboot') {
     setBusy(`${vm.id}:${action}`)
@@ -111,9 +104,6 @@ export function DashboardPage() {
         `${vm.name}: ${action === 'start' ? 'start' : action === 'shutdown' ? 'shutdown' : 'reboot'} queued`,
         'ok',
       )
-      // Flip the badge right away; the poll below replaces it with the hypervisor's truth.
-      const target = action === 'start' ? 'running' : action === 'shutdown' ? 'stopped' : 'running'
-      setVms((prev) => prev?.map((v) => (v.id === vm.id ? { ...v, state: target } : v)) ?? prev)
       setVersion((v) => v + 1)
     } catch (e) {
       toast(e instanceof Error ? e.message : `${action} failed`, 'bad')
@@ -122,7 +112,7 @@ export function DashboardPage() {
     }
   }
 
-  if (error && !data) return <ErrorNote>{error}</ErrorNote>
+  if (error && !data) return <div className="space-y-3"><ErrorNote>{error}</ErrorNote><Button onClick={() => setVersion(v => v + 1)}>Retry</Button></div>
   if (!data || !vms) return <DashboardSkeleton />
 
   const counts =
@@ -130,8 +120,8 @@ export function DashboardPage() {
       ? {
           total: adminOverview.vms.total,
           running: adminOverview.vms.running,
-          stopped: Math.max(0, adminOverview.vms.total - adminOverview.vms.running),
-          paused: 0,
+          stopped: adminOverview.vms.stopped,
+          paused: adminOverview.vms.paused,
         }
       : data.counts
   const allocated =
@@ -176,7 +166,6 @@ export function DashboardPage() {
           disk_gib: allocated.disk_gib,
         }
       : data.usage
-  const hostMemPct = live.mem_total_bytes ? (live.mem_used_bytes / live.mem_total_bytes) * 100 : 0
   const runningPct = counts.total ? (counts.running / counts.total) * 100 : 0
   const onlineNodes = nodes.filter((n) => n.status === 'online').length
 
@@ -215,10 +204,8 @@ export function DashboardPage() {
             <Button onClick={() => setVersion((v) => v + 1)}>
               <RotateCcw size={14} /> Refresh
             </Button>
-            <Link to="/servers">
-              <Button variant="primary">
-                <ServerIcon size={14} /> All servers
-              </Button>
+            <Link to="/servers" className="panel-link panel-link-primary">
+              <ServerIcon size={14} /> All servers
             </Link>
           </>
         }
@@ -270,7 +257,7 @@ export function DashboardPage() {
               ? undefined
               : counts.stopped
                 ? 'Not consuming runtime resources'
-                : 'Every server is running'
+                : 'No stopped servers'
           }
         />
         <Stat
@@ -288,14 +275,14 @@ export function DashboardPage() {
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <section className="min-w-0">
+        <section className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-2">
             <div>
               <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-ink">
                 {isAdmin ? 'Fleet' : 'Your servers'}
               </h2>
               <p className="mt-0.5 text-[12.5px] text-muted">
-                Live state, allocation and access at a glance.
+                {counts.total > vms.length ? `Showing ${vms.length} of ${counts.total} servers` : 'Status and allocated resources'}
               </p>
             </div>
             {counts.total > vms.length && (
@@ -321,9 +308,7 @@ export function DashboardPage() {
                   }
                   action={
                     isAdmin ? (
-                      <Link to="/admin" className="inline-flex">
-                        <Button>Open administration</Button>
-                      </Link>
+                      <Link to="/admin" className="panel-link">Open administration</Link>
                     ) : undefined
                   }
                 />
@@ -365,13 +350,11 @@ export function DashboardPage() {
               )}
             </>
           ) : (
-            <div className="grid gap-3 md:grid-cols-2">
-              {vms.map((vm, i) => (
+            <div className="server-grid">
+              {vms.map(vm => (
                 <ServerCard
                   key={vm.id}
                   vm={vm}
-                  index={i}
-                  extra={extras[vm.id]}
                   busy={busy}
                   onPower={power}
                 />
@@ -381,7 +364,7 @@ export function DashboardPage() {
 
             <Card padded={false}>
               <div className="px-4 pt-4 sm:px-5">
-                <SectionTitle hint="every action is recorded">Recent activity</SectionTitle>
+                <SectionTitle right={<Link to="/activity" className="text-sm text-accentInk hover:underline">View all</Link>}>Recent activity</SectionTitle>
               </div>
               {data.recent_activity.length === 0 ? (
                 <div className="flex items-start gap-2.5 px-4 pb-5 sm:px-5">
@@ -430,7 +413,7 @@ export function DashboardPage() {
         <aside className="min-w-0 space-y-4">
           <div className="space-y-4">
             {!isAdmin ? (
-              <section>
+              <Card>
                 <SectionTitle hint="your servers only">Your resources</SectionTitle>
                 <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-3">
@@ -454,7 +437,7 @@ export function DashboardPage() {
                     </p>
                   </div>
                 </div>
-              </section>
+              </Card>
             ) : (
               <Card>
                 <SectionTitle hint={`${onlineNodes}/${nodes.length} nodes online`}>
@@ -487,7 +470,7 @@ export function DashboardPage() {
                                 memPct > 90 ? 'text-bad' : memPct > 80 ? 'text-warn' : 'text-muted'
                               }`}
                             >
-                              {memPct.toFixed(0)}%
+                              {n.mem_total_bytes ? `${memPct.toFixed(0)}%` : 'Unavailable'}
                             </span>
                           </div>
                           <div className="mt-2">
@@ -505,11 +488,11 @@ export function DashboardPage() {
                         </div>
                       )
                     })}
-                    <div className="grid grid-cols-3 gap-3 border-t border-line pt-4">
+                    {live.mem_total_bytes > 0 && <div className="grid grid-cols-3 gap-3 border-t border-line pt-4">
                       <MiniMetric label="Host CPU" value={fmt.pct(live.cpu_fraction)} />
                       <MiniMetric label="RAM used" value={fmt.bytes(live.mem_used_bytes)} />
                       <MiniMetric label="Capacity" value={fmt.bytes(live.mem_total_bytes)} />
-                    </div>
+                    </div>}
                   </div>
                 )}
               </Card>
@@ -554,7 +537,7 @@ export function DashboardPage() {
                 />
               </div>
               <p className="mt-3 border-t border-line pt-3 text-[11.5px] text-dim">
-                Live data from {counts.running} of {counts.total} servers.
+                Includes allocations for stopped servers.
               </p>
               </Card>
             )}
@@ -650,64 +633,46 @@ export function ServersPage() {
   // An operator starts on the whole fleet: "mine" is normally empty for them.
   const [scope, setScope] = useState<'all' | 'mine' | 'unassigned'>(isAdmin ? 'all' : 'mine')
   const [version, setVersion] = useState(0)
-  const extras = useVmExtras(data?.vms ?? null, 24, version)
-
+  const [query, setQuery] = useState('')
+  const [term, setTerm] = useState('')
+  const [page, setPage] = useState(0)
+  const pageSize = 12
   useEffect(() => {
-    let alive = true
-    const load = async () => {
-      try {
-        const d = await api.get<VmList>(`/vms?scope=${scope}`)
-        if (alive) {
-          setData(d)
-          setError(null)
-        }
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : 'Failed to load')
+    if (query.trim() === term) return
+    const handle = setTimeout(() => {
+      setPage(0)
+      setData(null)
+      setTerm(query.trim())
+    }, 250)
+    return () => clearTimeout(handle)
+  }, [query, term])
+  const params = new URLSearchParams({ scope, q: term, limit: String(pageSize), offset: String(page * pageSize) })
+
+  usePoll(async (signal) => {
+    try {
+      const d = await api.get<VmList>(`/vms?${params}`, signal)
+      if (signal.aborted) return
+      if (!d.vms.length && page > 0) {
+        setPage(Math.max(0, Math.ceil(d.total / pageSize) - 1))
+        return
       }
+      setData(d)
+      setError(null)
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : 'Failed to load')
     }
-    void load()
-    return () => {
-      alive = false
-    }
-  }, [scope, version, isAdmin])
-
-  // Keep the fleet list live too: 8 s while visible.
-  usePoll(() => setVersion((v) => v + 1), 8000)
-
-  if (error) return <ErrorNote>{error}</ErrorNote>
-  if (!data) return <ServersSkeleton />
+  }, 15000, true, `${params}:${version}`)
+  const goTo = (n: number) => {
+    setPage(n)
+    setData(null)
+    window.scrollTo(0, 0)
+  }
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title={isAdmin && scope !== 'mine' ? 'All servers' : 'Servers'}
-        subtitle={
-          isAdmin ? (
-            scope === 'all' ? (
-              <>
-                Every VM on every node — <span className="tnum font-medium text-ink">{data.total}</span> in
-                total. Opening one lets you operate it as its owner would; every action is audited
-                against your account.
-              </>
-            ) : scope === 'unassigned' ? (
-              <>
-                <span className="tnum font-medium text-ink">{data.total}</span> VM
-                {data.total === 1 ? '' : 's'} with no owner — assign them from Administration →
-                Discovery.
-              </>
-            ) : (
-              <>
-                <span className="tnum font-medium text-ink">{data.total}</span> VM
-                {data.total === 1 ? '' : 's'} assigned to you personally.
-              </>
-            )
-          ) : (
-            <>
-              <span className="tnum font-medium text-ink">{data.total}</span> virtual{' '}
-              {data.total === 1 ? 'machine' : 'machines'} assigned to your account
-            </>
-          )
-        }
+        title={scope === 'all' ? 'All servers' : scope === 'unassigned' ? 'Unassigned servers' : 'Servers'}
+        subtitle={<span role="status">{data ? `${data.total} server${data.total === 1 ? '' : 's'} ${term ? 'matching your search' : 'in this view'}` : error ? 'Inventory unavailable' : 'Loading servers…'}</span>}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button onClick={() => setVersion((v) => v + 1)} title="Refresh server list">
@@ -717,15 +682,16 @@ export function ServersPage() {
               <div className="flex rounded-md border border-line bg-panel p-0.5">
                 {(
                   [
-                    ['all', 'All customers'],
+                    ['all', 'All'],
                     ['unassigned', 'Unassigned'],
                     ['mine', 'Mine'],
                   ] as const
                 ).map(([id, label]) => (
                   <button
                     key={id}
-                    onClick={() => setScope(id)}
-                    className={`rounded px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
+                    aria-pressed={scope === id}
+                    onClick={() => { if (scope !== id) { setScope(id); goTo(0) } }}
+                    className={`min-h-8 rounded px-3 py-1 text-[13px] font-medium transition-colors ${
                       scope === id
                         ? 'bg-accent-soft text-accentInk'
                         : 'text-muted hover:bg-hover hover:text-ink'
@@ -740,7 +706,18 @@ export function ServersPage() {
         }
       />
 
-      {data.vms.length === 0 ? (
+      <div className="relative max-w-md">
+        <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-dim" size={16} />
+        <Input type="search" className="!pl-10" aria-label="Search inventory" placeholder="Name, hostname or VM ID"
+          maxLength={64} value={query} onChange={e => setQuery(e.target.value)} />
+      </div>
+      {error && <ErrorNote>{error}</ErrorNote>}
+      {!data ? !error && <ServersSkeleton /> : !data.vms.length && term ? (
+        <Card>
+          <EmptyState icon={<Search size={18} />} title="No matching servers" body="Check the spelling or search for a different server."
+            action={<Button onClick={() => setQuery('')}>Clear search</Button>} />
+        </Card>
+      ) : data.vms.length === 0 ? (
         <Card>
           <EmptyState
             icon={<ServerIcon size={18} />}
@@ -762,21 +739,17 @@ export function ServersPage() {
             }
             action={
               isAdmin ? (
-                <Link to="/admin" className="inline-flex">
-                  <Button>Open administration</Button>
-                </Link>
+                <Link to="/admin" className="panel-link">Open administration</Link>
               ) : undefined
             }
           />
         </Card>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {data.vms.map((vm, i) => (
+        <div className="server-grid">
+          {data.vms.map(vm => (
             <ServerCard
               key={vm.id}
               vm={vm}
-              index={i}
-              extra={extras[vm.id]}
               busy={busy}
               onPower={async (v, action) => {
                 setBusy(`${v.id}:${action}`)
@@ -794,33 +767,34 @@ export function ServersPage() {
           ))}
         </div>
       )}
+      {data && data.total > pageSize && (
+        <nav aria-label="Server pages" className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
+          <Button disabled={!page} onClick={() => goTo(page - 1)}>Previous</Button>
+          <span className="tnum text-[13px] text-muted">Page {page + 1} of {Math.ceil(data.total / pageSize)}</span>
+          <Button disabled={(page + 1) * pageSize >= data.total} onClick={() => goTo(page + 1)}>Next</Button>
+        </nav>
+      )}
     </div>
   )
 }
 
 function ServerCard({
   vm,
-  index,
-  extra,
   busy,
   onPower,
 }: {
   vm: Vm
-  index: number
-  extra?: { ip: string | null; uptimeSecs: number | null; liveState: string | null }
   busy: string | null
   onPower: (vm: Vm, action: 'start' | 'shutdown') => void
 }) {
-  const state = extra?.liveState ?? vm.state
+  const [confirm, setConfirm] = useState(false)
+  const state = vm.state
   const running = state === 'running'
   return (
-    <motion.article
-      initial={{ opacity: 0, y: 5 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.22, delay: Math.min(index * 0.03, 0.18) }}
-      className="bubble-card min-w-0 overflow-hidden rounded-xl2 transition-colors hover:border-line-strong"
+    <article
+      className="bubble-card flex min-w-0 flex-col justify-between rounded-xl2 transition-colors hover:border-line-strong"
     >
-      <Link to={`/servers/${vm.id}`} className="block p-4 pb-3">
+      <Link to={`/servers/${vm.id}`} className="block rounded-xl2 p-4">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 items-start gap-2.5">
             <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-md border border-line bg-raised text-muted">
@@ -847,10 +821,10 @@ function ServerCard({
           <div className="min-w-0">
             <dt className="text-dim">IP address</dt>
             <dd
-              className={`truncate text-[12px] ${extra?.ip ? 'font-mono text-ink' : 'text-dim'}`}
-              title={extra?.ip ?? (extra ? 'No public IP assigned' : 'Loading IP…')}
+              className={`truncate text-[12px] ${vm.primary_ip ? 'font-mono text-ink' : 'text-dim'}`}
+              title={vm.primary_ip ?? 'Open the server to check guest interfaces'}
             >
-              {extra?.ip ?? (extra ? '—' : '…')}
+              {vm.primary_ip ?? 'View interfaces'}
             </dd>
           </div>
           <div className="min-w-0">
@@ -864,7 +838,7 @@ function ServerCard({
           <div className="min-w-0">
             <dt className="text-dim">Uptime</dt>
             <dd className="tnum truncate text-ink">
-              {running ? uptimeLabel(extra?.uptimeSecs ?? null) : '—'}
+              {running ? uptimeLabel(vm.uptime_secs ?? null) : '—'}
             </dd>
           </div>
           {vm.owner_email && (
@@ -876,13 +850,14 @@ function ServerCard({
         </dl>
       </Link>
 
-      <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-1 border-t border-line px-3 py-2">
         {running ? (
           <Button
             size="sm"
             variant="danger"
             loading={busy === `${vm.id}:shutdown`}
-            onClick={() => onPower(vm, 'shutdown')}
+            disabled={!!busy}
+            onClick={() => setConfirm(true)}
           >
             <CircleStop size={12} /> Stop
           </Button>
@@ -891,25 +866,27 @@ function ServerCard({
             size="sm"
             variant="primary"
             loading={busy === `${vm.id}:start`}
+            disabled={!!busy || state !== 'stopped'}
             onClick={() => onPower(vm, 'start')}
           >
             <Play size={12} /> Start
           </Button>
         )}
         <div className="flex items-center gap-1">
-          <Link to={`/servers/${vm.id}/console`}>
-            <Button size="sm" variant="ghost">
-              <Terminal size={12} /> Console
-            </Button>
+          <Link to={`/servers/${vm.id}/console`} className="panel-link panel-link-quiet">
+            <Terminal size={12} /> Console
           </Link>
-          <Link to={`/servers/${vm.id}`}>
-            <Button size="sm" variant="ghost">
-              Open <ArrowRight size={12} />
-            </Button>
+          <Link to={`/servers/${vm.id}`} className="panel-link panel-link-quiet">
+            Open <ArrowRight size={12} />
           </Link>
         </div>
       </div>
-    </motion.article>
+      <Modal open={confirm} title="Shut down server?" onClose={() => setConfirm(false)}
+        footer={<><Button onClick={() => setConfirm(false)}>Cancel</Button>
+          <Button variant="dangerSolid" disabled={!running || !!busy} onClick={() => { setConfirm(false); onPower(vm, 'shutdown') }}>Shut down</Button></>}>
+        Shutting down <strong>{vm.name}</strong> (#{vm.vmid}) interrupts services until the server is started again.
+      </Modal>
+    </article>
   )
 }
 
@@ -936,11 +913,7 @@ function DashboardSkeleton() {
 function ServersSkeleton() {
   return (
     <div className="space-y-5">
-      <div className="space-y-2">
-        <Skeleton className="h-8 w-48" />
-        <Skeleton className="h-4 w-64" />
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+      <div className="server-grid">
         {[0, 1, 2, 3, 4, 5].map((i) => (
           <Skeleton key={i} className="h-[248px]" />
         ))}

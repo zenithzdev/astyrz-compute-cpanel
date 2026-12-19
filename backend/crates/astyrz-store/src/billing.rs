@@ -163,6 +163,19 @@ pub async fn create_invoice(
     let cfg = settings(pool).await?;
     let mut tx = pool.begin().await?;
     let number = next_number(&mut tx).await?;
+    let servers: std::collections::BTreeSet<_> = items.iter().filter_map(|i| i.server_id).collect();
+    for server in servers {
+        sqlx::query("select id from vms where id=$1 and customer_id=$2 for share")
+            .bind(server)
+            .bind(customer_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                StoreError::Conflict(
+                    "The service changed accounts. Refresh before invoicing.".into(),
+                )
+            })?;
+    }
 
     let subtotal: i64 = items
         .iter()
@@ -291,6 +304,20 @@ pub async fn find_invoice_owned(
     .await?)
 }
 
+pub async fn outstanding_invoices(
+    pool: &PgPool,
+    customer_id: Uuid,
+) -> Result<Vec<Invoice>, StoreError> {
+    Ok(sqlx::query_as::<_, Invoice>(&format!(
+        "select {INVOICE_COLS} from invoices
+        where customer_id=$1 and status in ('open','issued','overdue')
+        order by due_at,number limit 5"
+    ))
+    .bind(customer_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn list_invoices(
     pool: &PgPool,
     customer_id: Option<Uuid>,
@@ -374,6 +401,7 @@ pub enum PayError {
     NotFound,
     AlreadyPaid,
     DuplicateReference,
+    AssignmentChanged,
     /// Zero-value invoice: it is settled on issue and cannot take a payment.
     NothingToPay,
     /// Anything else, kept verbatim so the caller can log the real cause.
@@ -452,11 +480,12 @@ pub async fn mark_paid(
     .await
     .map_err(|_| PayError::NotFound)?;
 
-    // Renew every service on the invoice for one billing cycle.
-    let servers: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
-        "select i.server_id, v.billing_cycle, i.amount_cents
+    // Lock in a stable order. Never renew a different customer's service with
+    // this invoice, or undo a cancellation after the invoice was issued.
+    let servers: Vec<(Uuid, String, Option<i64>, Option<Uuid>, String)> = sqlx::query_as(
+        "select i.server_id, v.billing_cycle, i.amount_cents,v.customer_id,v.billing_state
          from invoice_items i join vms v on v.id = i.server_id
-         where i.invoice_id = $1",
+         where i.invoice_id = $1 order by v.id for update of v",
     )
     .bind(invoice_id)
     .fetch_all(&mut *tx)
@@ -464,7 +493,10 @@ pub async fn mark_paid(
     .map_err(|_| PayError::NotFound)?;
 
     let mut renewed = Vec::new();
-    for (server_id, cycle, amount) in servers {
+    for (server_id, cycle, amount, owner, state) in servers {
+        if owner != Some(customer_id) || state == "cancelled" {
+            return Err(PayError::AssignmentChanged);
+        }
         let months: i32 = match cycle.as_str() {
             "quarterly" => 3,
             "yearly" => 12,
@@ -531,11 +563,11 @@ pub async fn summary(
     let cfg = settings(pool).await?;
     let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "select
-            count(*) filter (where status = 'open') as open_invoices,
-            coalesce(sum(total_cents) filter (where status = 'open'), 0)::bigint as open_cents,
+            count(*) filter (where status in ('open','issued','overdue')) as open_invoices,
+            coalesce(sum(total_cents) filter (where status in ('open','issued','overdue')), 0)::bigint as open_cents,
             coalesce(sum(total_cents) filter (where status = 'paid'), 0)::bigint as paid_cents,
-            count(*) filter (where status = 'open' and due_at < now()) as overdue_invoices,
-            coalesce(sum(total_cents) filter (where status = 'open' and due_at < now()), 0)::bigint as overdue_cents
+            count(*) filter (where status='overdue' or (status in ('open','issued') and due_at<now())) as overdue_invoices,
+            coalesce(sum(total_cents) filter (where status='overdue' or (status in ('open','issued') and due_at<now())), 0)::bigint as overdue_cents
          from invoices where ($1::uuid is null or customer_id = $1)",
     )
     .bind(customer_id)
@@ -620,7 +652,21 @@ pub async fn create_request(
     kind: &str,
     details: serde_json::Value,
 ) -> Result<ServiceRequest, StoreError> {
-    Ok(sqlx::query_as::<_, ServiceRequest>(
+    let mut tx = pool.begin().await?;
+    crate::vms::lock_request_vm(&mut tx, server_id, customer_id).await?;
+    if sqlx::query_scalar::<_, bool>(
+        "select exists(select from service_requests where
+        customer_id=$1 and server_id=$2 and kind=$3 and status='pending')",
+    )
+    .bind(customer_id)
+    .bind(server_id)
+    .bind(kind)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Err(StoreError::RequestExists);
+    }
+    let req = sqlx::query_as::<_, ServiceRequest>(
         "with ins as (
             insert into service_requests (customer_id, server_id, kind, details)
             values ($1, $2, $3, $4)
@@ -635,8 +681,10 @@ pub async fn create_request(
     .bind(server_id)
     .bind(kind)
     .bind(details)
-    .fetch_one(pool)
-    .await?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(req)
 }
 
 pub async fn list_requests(
@@ -650,11 +698,11 @@ pub async fn list_requests(
                 r.created_at, r.decided_at, r.decided_by,
                 v.name as server_name, u.email as customer_email
          from service_requests r
-         join vms v on v.id = r.server_id
+          left join vms v on v.id = r.server_id and v.customer_id=r.customer_id
          join users u on u.id = r.customer_id
          where ($1::uuid is null or r.customer_id = $1)
            and ($2::text is null or r.status = $2)
-         order by r.created_at desc limit $3",
+          order by r.created_at desc,r.id desc limit $3",
     )
     .bind(customer_id)
     .bind(status)
@@ -673,10 +721,18 @@ pub async fn decide_request(
     decided_by: Uuid,
 ) -> Result<Option<ServiceRequest>, StoreError> {
     let mut tx = pool.begin().await?;
+    sqlx::query(
+        "select v.id from vms v join service_requests r on r.server_id=v.id
+        where r.id=$1 for update of v",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let updated = sqlx::query_as::<_, ServiceRequest>(
         "update service_requests
          set status = $2, note = coalesce($3, note), decided_at = now(), decided_by = $4
-         where id = $1 and status = 'pending'
+          where id = $1 and status = 'pending' and ($2='rejected' or exists(
+            select from vms v where v.id=service_requests.server_id and v.customer_id=service_requests.customer_id))
          returning id, customer_id, server_id, kind, details, status, note,
                    created_at, decided_at, decided_by,
                    null::text as server_name, null::text as customer_email",
@@ -691,9 +747,10 @@ pub async fn decide_request(
     if let Some(req) = &updated {
         if status == "approved" && req.kind == "cancel" {
             sqlx::query(
-                "update vms set billing_state = 'cancelled', updated_at = now() where id = $1",
+                "update vms set billing_state = 'cancelled', updated_at = now() where id = $1 and customer_id=$2",
             )
             .bind(req.server_id)
+            .bind(req.customer_id)
             .execute(&mut *tx)
             .await?;
         }
@@ -734,8 +791,8 @@ pub async fn verified_payment_services(pool: &PgPool) -> Result<Vec<BillableServ
         "select distinct v.id as vm_id, v.name, v.customer_id, v.expires_at, v.billing_state
          from vms v
          join invoice_items ii on ii.server_id = v.id
-         join invoices i on i.id = ii.invoice_id and i.status = 'paid'
-         join payments p on p.invoice_id = i.id and p.status = 'succeeded'
+         join invoices i on i.id = ii.invoice_id and i.status = 'paid' and i.customer_id=v.customer_id
+         join payments p on p.invoice_id = i.id and p.status = 'succeeded' and p.customer_id=v.customer_id
          where v.billing_state = 'suspended' and v.customer_id is not null
            and p.created_at > coalesce(v.suspended_at, now() - interval '365 days')
          order by v.name",
@@ -747,16 +804,24 @@ pub async fn verified_payment_services(pool: &PgPool) -> Result<Vec<BillableServ
 pub async fn set_billing_state(
     pool: &PgPool,
     vm_id: Uuid,
+    customer_id: Uuid,
     state: &str,
 ) -> Result<bool, StoreError> {
     let r = sqlx::query(
         "update vms set billing_state = $2,
-                suspended_at = case when $2 = 'suspended' then now() else suspended_at end,
+                suspended_at = case when $2 = 'suspended' then now() else null end,
                 updated_at = now()
-         where id = $1 and billing_state <> $2",
+         where id = $1 and customer_id=$3 and (
+           ($2='suspended' and billing_state='active' and expires_at<now())
+           or ($2='active' and billing_state='suspended' and exists(
+              select from invoice_items ii join invoices i on i.id=ii.invoice_id
+              join payments p on p.invoice_id=i.id where ii.server_id=vms.id
+                and i.customer_id=$3 and p.customer_id=$3 and i.status='paid' and p.status='succeeded'
+                and p.created_at>coalesce(vms.suspended_at,now()-interval '365 days'))))",
     )
     .bind(vm_id)
     .bind(state)
+    .bind(customer_id)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() > 0)
@@ -767,7 +832,8 @@ pub async fn mark_overdue(pool: &PgPool, vm_id: Uuid) -> Result<bool, StoreError
     let r = sqlx::query(
         "update invoices set status = 'overdue', overdue_at = now(), updated_at = now()
          where status = 'open' and due_at < now()
-           and id in (select invoice_id from invoice_items where server_id = $1)",
+           and id in (select ii.invoice_id from invoice_items ii join vms v on v.id=ii.server_id
+             where ii.server_id=$1 and v.customer_id=invoices.customer_id and v.expires_at<now())",
     )
     .bind(vm_id)
     .execute(pool)

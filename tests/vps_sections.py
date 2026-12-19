@@ -1,5 +1,12 @@
-import json, urllib.request, urllib.error, http.cookiejar, sys
+import json, os, urllib.request, urllib.error, http.cookiejar, sys
 BASE='http://127.0.0.1:8090/api/v1'
+
+def required(name):
+    value = os.environ.get(name)
+    if not value:
+        raise SystemExit(f'missing required test secret: {name}')
+    return value
+
 def session(e,pw):
     jar=http.cookiejar.CookieJar(); op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     d=json.dumps({'email':e,'password':pw}).encode()
@@ -15,8 +22,11 @@ def session(e,pw):
             try: return e.code, json.loads(raw) if raw.strip() else None
             except Exception: return e.code, raw[:300]
     return c
-c=session('gurmeharbajwa37@gmail.com','dMO_ebW78APD2QZIVSKjrs_EuPvygRRLTmhbKJrnV8o-K8igfOGKBhhjEqTrIi-gjBLJ1xqKVr12VtvgTgOZr1Y')
-st,v=c('GET','/vms'); vm=[x for x in v['vms'] if x['name']=='iconic'][0]; vid=vm['id']
+TEST_EMAIL = required('VPS_TEST_EMAIL')
+TEST_PASSWORD = required('VPS_TEST_PASSWORD')
+TEST_VM_NAME = required('VPS_TEST_VM_NAME')
+c=session(TEST_EMAIL, TEST_PASSWORD)
+st,v=c('GET','/vms'); vm=[x for x in v['vms'] if x['name']==TEST_VM_NAME][0]; vid=vm['id']
 
 def show(label, res):
     st,body = res
@@ -31,7 +41,7 @@ st,rot=c('POST',f'/vms/{vid}/credentials/rotate',{})
 show('rotate+verify', (st,rot))
 newpw = rot.get('password') if isinstance(rot,dict) else None
 show('reveal after', c('GET',f'/vms/{vid}/credentials/reveal'))
-if newpw: open('/tmp/.iconic_pw','w').write(newpw)
+if newpw: print('generated credential verified (not persisted)')
 
 print('\n=== hostname (OS level) ===')
 show('read', c('GET',f'/vms/{vid}/os-hostname'))

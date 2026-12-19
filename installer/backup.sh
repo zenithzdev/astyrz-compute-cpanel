@@ -33,8 +33,11 @@ done
 require_root
 require_owned_install
 detect_os
+[[ "${KEEP}" =~ ^[0-9]+$ ]] && (( KEEP >= 1 && KEEP <= 10000 )) ||
+  die "--keep must be an integer from 1 to 10000"
 
 DB_NAME="$(state_get DB_NAME)"; DB_NAME="${DB_NAME:-$DEFAULT_DB_NAME}"
+validate_pg_identifier "${DB_NAME}" "database name"
 OUT="${OUT:-${BACKUP_DIR}}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DEST="${OUT}/${TS}"
@@ -47,18 +50,19 @@ chmod 700 "${OUT}" "${DEST}"
 [[ $QUIET == 1 ]] || log "dumping database ${DB_NAME}"
 if ! sudo -u postgres pg_dump --format=custom --no-owner --dbname="${DB_NAME}" \
      > "${DEST}/database.dump"; then
-  rm -rf "${DEST}"
+  rm -rf -- "${DEST}"
   die "pg_dump failed; no partial backup kept"
 fi
 # The dump is 0600 root, so verification reads it as root (no database connection needed).
 TABLES=$(pg_restore --list "${DEST}/database.dump" | grep -c 'TABLE DATA' || true)
-(( TABLES > 0 )) || { rm -rf "${DEST}"; die "dump contains no table data — refusing to keep it"; }
+(( TABLES > 0 )) || { rm -rf -- "${DEST}"; die "dump contains no table data — refusing to keep it"; }
 [[ $QUIET == 1 ]] || ok "database dumped (${TABLES} tables with data)"
 
 # ---- customer files -------------------------------------------------------
 [[ $QUIET == 1 ]] || log "archiving ${DATA_DIR}"
+[[ ! -L "${DATA_DIR}" ]] || die "${DATA_DIR} is a symlink — refusing to archive redirected data"
 if [[ -d "${DATA_DIR}" ]]; then
-  tar -C "$(dirname "${DATA_DIR}")" -czf "${DEST}/files.tar.gz" "$(basename "${DATA_DIR}")"
+  tar -C "$(dirname "${DATA_DIR}")" -czf "${DEST}/files.tar.gz" -- "$(basename "${DATA_DIR}")"
 else
   warn "${DATA_DIR} does not exist; archiving an empty tree"
   tar -czf "${DEST}/files.tar.gz" --files-from /dev/null

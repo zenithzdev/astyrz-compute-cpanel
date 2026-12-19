@@ -9,17 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use astyrz_auth::{
-    generate_api_token, generate_token, hash_password, hash_token, sign_console_ticket,
-    verify_password, PasswordVerify, Totp,
-};
+use astyrz_auth::{generate_api_token, generate_token, hash_token, PasswordVerify, Totp};
 use astyrz_core::rbac::{Permission, Role};
 use astyrz_core::validation;
 use astyrz_store::{users, UserPublic};
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{AuthUser, SESSION_COOKIE};
-use crate::middleware::RequestId;
+use crate::middleware::{ClientIp, RequestId};
 use crate::state::AppState;
 
 // ---------------------------------------------------------------- helpers
@@ -41,8 +38,70 @@ fn clear_session_cookie(cfg: &crate::config::Config) -> HeaderValue {
     HeaderValue::from_str(&v).expect("cookie value is ASCII")
 }
 
-fn ip_to_string(ip: &Option<String>) -> Option<&str> {
-    ip.as_deref()
+// Argon2 uses ~19 MiB per verification. Never block Tokio or queue unbounded jobs.
+async fn password_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> ApiResult<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(3), SLOTS.acquire())
+        .await
+        .map_err(|_| ApiError::rate_limited(3))?
+        .map_err(|_| ApiError::rate_limited(3))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| ApiError::internal("password worker", e))
+}
+
+pub(super) async fn hash_password(plain: &str) -> ApiResult<String> {
+    let plain = zeroize::Zeroizing::new(plain.to_owned());
+    password_work(move || astyrz_auth::hash_password(&plain))
+        .await?
+        .map_err(|e| ApiError::internal("password hash", e))
+}
+
+async fn verify_password(plain: &str, stored: &str) -> ApiResult<PasswordVerify> {
+    if plain.len() > 1024 {
+        return Ok(PasswordVerify::Wrong);
+    }
+    let plain = zeroize::Zeroizing::new(plain.to_owned());
+    let stored = stored.to_owned();
+    password_work(move || astyrz_auth::verify_password(&plain, &stored)).await
+}
+
+async fn security_budget(state: &AppState, auth: &AuthUser) -> ApiResult<()> {
+    auth.require_session()?;
+    let d = state
+        .limiter
+        .check(
+            &format!("security:{}", auth.id()),
+            10,
+            std::time::Duration::from_secs(300),
+        )
+        .await;
+    if !d.allowed {
+        return Err(ApiError::rate_limited(d.retry_after_secs));
+    }
+    Ok(())
+}
+
+fn recovery_hashes(codes: &[String]) -> Vec<String> {
+    codes
+        .iter()
+        .map(|c| hex::encode(hash_token(c.trim())))
+        .collect()
+}
+
+fn check_label(field: &'static str, value: &str, max: usize) -> ApiResult<()> {
+    if value.chars().count() > max || value.chars().any(char::is_control) {
+        return Err(ApiError::validation_one(
+            field,
+            format!("Use up to {max} characters and no control characters."),
+        ));
+    }
+    Ok(())
 }
 
 async fn audit(
@@ -59,7 +118,7 @@ async fn audit(
         Some((t, i)) => (Some(t), Some(i)),
         None => (None, None),
     };
-    let _ = astyrz_store::platform::audit(
+    if astyrz_store::platform::audit(
         state.db.pool(),
         astyrz_store::platform::AuditEntry {
             actor_id: actor,
@@ -72,7 +131,11 @@ async fn audit(
             metadata,
         },
     )
-    .await;
+    .await
+    .is_err()
+    {
+        tracing::error!(action, "audit write failed");
+    }
 }
 
 // ---------------------------------------------------------------- register / login
@@ -93,7 +156,7 @@ pub struct RegisterResponse {
 pub async fn register(
     State(state): State<AppState>,
     Extension(RequestId(req_id)): Extension<RequestId>,
-    headers: axum::http::HeaderMap,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(body): Json<RegisterBody>,
 ) -> ApiResult<Response> {
     if !state.cfg.allow_registration {
@@ -104,7 +167,6 @@ pub async fn register(
         ));
     }
 
-    let ip = crate::extract::client_ip_from_headers(&headers, state.cfg.behind_proxy);
     let decision = state
         .limiter
         .check(
@@ -122,7 +184,7 @@ pub async fn register(
     // Invite-only mode: a sign-up from an address that is not on the allowlist never
     // creates an account in the first place.
     if !state.cfg.email_allowed(&email) {
-        tracing::warn!(email = %email, "sign-up refused: address is not allowlisted");
+        tracing::warn!("sign-up refused: address is not allowlisted");
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "EMAIL_NOT_ALLOWED",
@@ -132,7 +194,12 @@ pub async fn register(
 
     validation::password(&body.password).map_err(|e| ApiError::validation(vec![e]))?;
 
-    let hash = hash_password(&body.password).map_err(|e| ApiError::internal("password hash", e))?;
+    check_label(
+        "display_name",
+        body.display_name.as_deref().unwrap_or_default(),
+        100,
+    )?;
+    let hash = hash_password(&body.password).await?;
     let user = users::create(
         state.db.pool(),
         users::NewUser {
@@ -145,8 +212,7 @@ pub async fn register(
     )
     .await?;
 
-    // Issue an email verification token. Delivery is out of scope for this build: the token
-    // is logged at info level for the operator and returned only when explicitly enabled.
+    // Only the digest is stored. The link goes directly to the mailer.
     let verify = generate_token();
     users::create_verification(
         state.db.pool(),
@@ -157,6 +223,7 @@ pub async fn register(
     )
     .await?;
     tracing::info!(request_id = %req_id, user = %user.id, "email verification token issued");
+    queue_verification(&state, &user.email, &verify);
 
     audit(
         &state,
@@ -202,10 +269,11 @@ pub struct LoginResponse {
 pub async fn login(
     State(state): State<AppState>,
     Extension(RequestId(req_id)): Extension<RequestId>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     headers: axum::http::HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
-    let ip = crate::extract::client_ip_from_headers(&headers, state.cfg.behind_proxy);
+    let email = validation::email(&body.email).map_err(|e| ApiError::validation(vec![e]))?;
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -214,7 +282,7 @@ pub async fn login(
     // Rate limit by IP *and* by account so one noisy IP cannot lock out everybody, and a
     // distributed attempt on one account still gets throttled.
     let ip_key = format!("login:ip:{}", ip.as_deref().unwrap_or("unknown"));
-    let acct_key = format!("login:acct:{}", body.email.to_ascii_lowercase());
+    let acct_key = format!("login:acct:{}", hex::encode(hash_token(&email)));
     for (key, limit) in [(ip_key.as_str(), 20u32), (acct_key.as_str(), 10u32)] {
         let d = state
             .limiter
@@ -225,17 +293,18 @@ pub async fn login(
         }
     }
 
-    let user = users::find_by_email(state.db.pool(), &body.email).await?;
+    let user = users::find_by_email(state.db.pool(), &email).await?;
 
     let Some(user) = user else {
         // Burn comparable time so an attacker cannot enumerate accounts by timing.
         let _ = verify_password(
             &body.password,
             "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA",
-        );
+        )
+        .await?;
         users::record_login_failure(
             state.db.pool(),
-            &body.email,
+            &email,
             None,
             ip.as_deref(),
             ua.as_deref(),
@@ -266,7 +335,7 @@ pub async fn login(
         }
     }
 
-    match verify_password(&body.password, &user.password_hash) {
+    match verify_password(&body.password, &user.password_hash).await? {
         PasswordVerify::Ok => {}
         PasswordVerify::Malformed => {
             tracing::error!(user = %user.id, "stored password hash is malformed");
@@ -313,7 +382,8 @@ pub async fn login(
         ));
     }
 
-    // Second factor.
+    let mut matched_step = None;
+    let mut recovery_hash = None;
     if user.totp_enabled {
         let secret = user
             .totp_secret_enc
@@ -323,7 +393,10 @@ pub async fn login(
             .secrets
             .open(secret)
             .map_err(|e| ApiError::internal("2fa decrypt", e))?;
-        let totp = Totp::new(secret.to_vec());
+        let totp = std::str::from_utf8(&secret)
+            .ok()
+            .and_then(Totp::from_base32)
+            .ok_or_else(|| ApiError::internal("open totp", "bad encoding"))?;
 
         let supplied = body
             .totp_code
@@ -340,74 +413,56 @@ pub async fn login(
                 .into_response());
         };
 
-        let ok = if body.totp_code.is_some() {
-            // A code that was already consumed must not open a second session (RFC 6238
-            // section 5.2): compare the matched step against the newest recorded one.
-            match totp.verify_step(&supplied) {
-                None => false,
-                Some(step) => {
-                    let last = users::totp_last_used_step(state.db.pool(), user.id).await?;
-                    if last.is_some_and(|s| step <= s) {
-                        tracing::warn!(user = %user.id, step, "replayed TOTP code rejected");
-                        false
-                    } else {
-                        users::set_totp_last_used_step(state.db.pool(), user.id, step).await?;
-                        true
-                    }
-                }
+        if body.totp_code.is_some() {
+            if supplied.len() == 6 && supplied.bytes().all(|c| c.is_ascii_digit()) {
+                matched_step = totp.verify_step(&supplied);
             }
-        } else {
-            // Recovery codes are single-use: remove on success.
-            let hashes = users::take_recovery_hash(state.db.pool(), user.id).await?;
-            let supplied_hash = hex::encode(hash_token(supplied.trim()));
-            if hashes.iter().any(|h| h == &supplied_hash) {
-                let remaining: Vec<String> =
-                    hashes.into_iter().filter(|h| h != &supplied_hash).collect();
-                users::set_recovery_hashes(state.db.pool(), user.id, &remaining).await?;
-                true
-            } else {
-                false
-            }
-        };
-
-        if !ok {
-            users::record_login_failure(
-                state.db.pool(),
-                &user.email,
-                Some(user.id),
-                ip.as_deref(),
-                ua.as_deref(),
-                "bad 2fa",
-            )
-            .await?;
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "INVALID_2FA",
-                "That two-factor code is not valid.",
-            ));
+        } else if supplied.len() <= 64 && !supplied.trim().is_empty() {
+            recovery_hash = Some(hex::encode(hash_token(supplied.trim())));
         }
     }
 
-    // Rotate the hash if the policy improved.
-    if astyrz_auth::password::needs_rehash(&user.password_hash) {
-        if let Ok(new_hash) = hash_password(&body.password) {
-            let _ = users::set_password(state.db.pool(), user.id, &new_hash).await;
-        }
-    }
-
+    let upgraded_hash = if astyrz_auth::password::needs_rehash(&user.password_hash) {
+        Some(hash_password(&body.password).await?)
+    } else {
+        None
+    };
     let token = generate_token();
     let csrf = generate_token();
-    let session_id = users::create_session(
+    let Some(session_id) = users::finish_login(
         state.db.pool(),
-        user.id,
-        &hash_token(&token),
-        &csrf,
-        ip.as_deref(),
-        ua.as_deref(),
-        state.cfg.session_ttl_hours,
+        users::Login {
+            user: &user,
+            step: matched_step,
+            recovery_hash: recovery_hash.as_deref(),
+            upgraded_hash: upgraded_hash.as_deref(),
+            token_hash: &hash_token(&token),
+            csrf: &csrf,
+            ip: ip.as_deref(),
+            ua: ua.as_deref(),
+            ttl_hours: state.cfg.session_ttl_hours as i32,
+        },
     )
-    .await?;
-    users::record_login_success(state.db.pool(), user.id, ip.as_deref(), ua.as_deref()).await?;
+    .await?
+    else {
+        if !user.totp_enabled {
+            return Err(ApiError::unauthenticated());
+        }
+        users::record_login_failure(
+            state.db.pool(),
+            &user.email,
+            Some(user.id),
+            ip.as_deref(),
+            ua.as_deref(),
+            "bad 2fa",
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_2FA",
+            "That two-factor code is invalid or already used.",
+        ));
+    };
 
     audit(
         &state,
@@ -436,6 +491,7 @@ pub async fn login(
 }
 
 pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Response> {
+    auth.require_session()?;
     if let Some(session) = &auth.session {
         users::revoke_session(state.db.pool(), session.id, auth.id()).await?;
     }
@@ -459,6 +515,7 @@ pub async fn logout(State(state): State<AppState>, auth: AuthUser) -> ApiResult<
 // ---------------------------------------------------------------- me
 
 pub async fn me(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let plan = astyrz_store::platform::plan_for_user(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({
         "user": UserPublic::from(&auth.user),
@@ -472,6 +529,11 @@ fn permissions_for(auth: &AuthUser) -> Vec<&'static str> {
     use Permission::*;
     [
         VmRead,
+        VmCredentials,
+        IpRequestWrite,
+        VmCreate,
+        VmDelete,
+        VmMigrate,
         VmPower,
         VmConsole,
         VmSnapshot,
@@ -512,6 +574,13 @@ pub async fn update_profile(
     Json(body): Json<UpdateProfileBody>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::AccountWrite)?;
+    check_label(
+        "display_name",
+        body.display_name.as_deref().unwrap_or_default(),
+        100,
+    )?;
+    check_label("company", body.company.as_deref().unwrap_or_default(), 150)?;
+    check_label("timezone", body.timezone.as_deref().unwrap_or_default(), 64)?;
     sqlx::query(
         "update users set display_name = coalesce($2, display_name),
                 company = coalesce($3, company), timezone = coalesce($4, timezone),
@@ -543,7 +612,8 @@ pub async fn change_password(
     auth: AuthUser,
     Json(body): Json<ChangePasswordBody>,
 ) -> ApiResult<Json<Value>> {
-    match verify_password(&body.current_password, &auth.user.password_hash) {
+    security_budget(&state, &auth).await?;
+    match verify_password(&body.current_password, &auth.user.password_hash).await? {
         PasswordVerify::Ok => {}
         _ => {
             return Err(ApiError::new(
@@ -554,18 +624,19 @@ pub async fn change_password(
         }
     }
     validation::password(&body.new_password).map_err(|e| ApiError::validation(vec![e]))?;
-    let hash = hash_password(&body.new_password).map_err(|e| ApiError::internal("hash", e))?;
-    users::set_password(state.db.pool(), auth.id(), &hash).await?;
-
-    let mut revoked = 0;
-    if body.revoke_others.unwrap_or(true) {
-        revoked = users::revoke_all_sessions(
-            state.db.pool(),
-            auth.id(),
-            auth.session.as_ref().map(|s| s.id),
-        )
-        .await?;
-    }
+    let hash = hash_password(&body.new_password).await?;
+    let revoked = users::replace_password(
+        state.db.pool(),
+        auth.id(),
+        &hash,
+        users::PasswordProof::Current {
+            hash: &auth.user.password_hash,
+            keep: auth.principal.session_id,
+            revoke_others: body.revoke_others.unwrap_or(true),
+        },
+    )
+    .await?
+    .ok_or_else(ApiError::unauthenticated)?;
     audit(
         &state,
         Some(auth.id()),
@@ -584,6 +655,7 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let rows = users::list_sessions(state.db.pool(), auth.id()).await?;
     let current = auth.session.as_ref().map(|s| s.id);
     let items: Vec<Value> = rows
@@ -608,6 +680,7 @@ pub async fn revoke_session(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require_session()?;
     let ok = users::revoke_session(state.db.pool(), id, auth.id()).await?;
     if !ok {
         return Err(ApiError::not_found());
@@ -619,6 +692,7 @@ pub async fn login_history(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let rows = users::list_login_events(state.db.pool(), auth.id(), 50, 0).await?;
     Ok(Json(json!({ "events": rows })))
 }
@@ -627,6 +701,7 @@ pub async fn notifications(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountRead)?;
     let items = users::list_notifications(state.db.pool(), auth.id(), 50).await?;
     Ok(Json(json!({ "notifications": items })))
 }
@@ -640,10 +715,10 @@ pub struct ResetRequestBody {
 
 pub async fn reset_request(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(body): Json<ResetRequestBody>,
 ) -> ApiResult<Json<Value>> {
-    let ip = crate::extract::client_ip_from_headers(&headers, state.cfg.behind_proxy);
+    let email = validation::email(&body.email).map_err(|e| ApiError::validation(vec![e]))?;
     let d = state
         .limiter
         .check(
@@ -657,7 +732,18 @@ pub async fn reset_request(
     }
 
     // Always answer the same way, whether or not the account exists.
-    if let Some(user) = users::find_by_email(state.db.pool(), &body.email).await? {
+    let account = state
+        .limiter
+        .check(
+            &format!("reset:acct:{}", hex::encode(hash_token(&email))),
+            3,
+            std::time::Duration::from_secs(3600),
+        )
+        .await;
+    if let Some(user) = users::find_by_email(state.db.pool(), &email)
+        .await?
+        .filter(|u| account.allowed && u.status == "active")
+    {
         let token = generate_token();
         users::create_verification(
             state.db.pool(),
@@ -668,14 +754,17 @@ pub async fn reset_request(
         )
         .await?;
         let link = format!(
-            "{}/reset-password?token={}",
+            "{}/reset-password#token={}",
             state.cfg.public_url.trim_end_matches('/'),
             token
         );
         let email = user.email.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::mail::send_password_reset(&email, &link).await {
-                tracing::error!(error = %e, "password reset mail could not be queued");
+            if crate::mail::send_password_reset(&email, &link)
+                .await
+                .is_err()
+            {
+                tracing::error!("password reset mail could not be queued");
             }
         });
     }
@@ -696,9 +785,14 @@ pub async fn reset_confirm(
     Json(body): Json<ResetConfirmBody>,
 ) -> ApiResult<Json<Value>> {
     validation::password(&body.password).map_err(|e| ApiError::validation(vec![e]))?;
-    let Some(user_id) =
-        users::consume_verification(state.db.pool(), "password_reset", &hash_token(&body.token))
-            .await?
+    let token = hash_token(&body.token);
+    let Some(user_id) = sqlx::query_scalar::<_, Uuid>(
+        "select user_id from verification_tokens
+        where kind='password_reset' and token_hash=$1 and used_at is null and expires_at>now()",
+    )
+    .bind(&token)
+    .fetch_optional(state.db.pool())
+    .await?
     else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -706,10 +800,32 @@ pub async fn reset_confirm(
             "That reset link is invalid or has expired.",
         ));
     };
-    let hash = hash_password(&body.password).map_err(|e| ApiError::internal("hash", e))?;
-    users::set_password(state.db.pool(), user_id, &hash).await?;
-    // A password reset logs out every existing session — that is the point of resetting.
-    let revoked = users::revoke_all_sessions(state.db.pool(), user_id, None).await?;
+    let hash = hash_password(&body.password).await?;
+    let revoked = users::replace_password(
+        state.db.pool(),
+        user_id,
+        &hash,
+        users::PasswordProof::Reset(&token),
+    )
+    .await?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TOKEN",
+            "That reset link is invalid or has expired.",
+        )
+    })?;
+    audit(
+        &state,
+        Some(user_id),
+        None,
+        "account.password_reset",
+        None,
+        None,
+        None,
+        json!({"revoked_sessions":revoked}),
+    )
+    .await;
     Ok(Json(json!({ "ok": true, "revoked_sessions": revoked })))
 }
 
@@ -722,9 +838,7 @@ pub async fn verify_email(
     State(state): State<AppState>,
     Json(body): Json<VerifyEmailBody>,
 ) -> ApiResult<Json<Value>> {
-    let Some(user_id) =
-        users::consume_verification(state.db.pool(), "email_verify", &hash_token(&body.token))
-            .await?
+    let Some(user_id) = users::verify_email(state.db.pool(), &hash_token(&body.token)).await?
     else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -732,16 +846,51 @@ pub async fn verify_email(
             "That link is invalid or has expired.",
         ));
     };
-    users::mark_email_verified(state.db.pool(), user_id).await?;
+    audit(
+        &state,
+        Some(user_id),
+        None,
+        "account.email_verified",
+        None,
+        None,
+        None,
+        json!({}),
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
+}
+
+fn queue_verification(state: &AppState, email: &str, token: &str) {
+    let link = format!(
+        "{}/verify-email#token={token}",
+        state.cfg.public_url.trim_end_matches('/')
+    );
+    let email = email.to_owned();
+    tokio::spawn(async move {
+        if crate::mail::send_verification(&email, &link).await.is_err() {
+            tracing::error!("verification mail could not be queued");
+        }
+    });
 }
 
 pub async fn request_email_verification(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::AccountWrite)?;
     if auth.user.email_verified_at.is_some() {
         return Ok(Json(json!({ "ok": true, "already_verified": true })));
+    }
+    let d = state
+        .limiter
+        .check(
+            &format!("verify:{}", auth.id()),
+            3,
+            std::time::Duration::from_secs(3600),
+        )
+        .await;
+    if !d.allowed {
+        return Err(ApiError::rate_limited(d.retry_after_secs));
     }
     let token = generate_token();
     users::create_verification(
@@ -753,6 +902,7 @@ pub async fn request_email_verification(
     )
     .await?;
     tracing::info!(user = %auth.id(), "email verification token re-issued");
+    queue_verification(&state, &auth.user.email, &token);
     Ok(Json(
         json!({ "ok": true, "message": "Verification email queued." }),
     ))
@@ -761,6 +911,7 @@ pub async fn request_email_verification(
 // ---------------------------------------------------------------- 2FA
 
 pub async fn totp_setup(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    security_budget(&state, &auth).await?;
     if auth.user.totp_enabled {
         return Err(ApiError::conflict(
             "Two-factor authentication is already enabled.",
@@ -772,7 +923,18 @@ pub async fn totp_setup(State(state): State<AppState>, auth: AuthUser) -> ApiRes
         .seal(setup.secret_base32.as_bytes())
         .map_err(|e| ApiError::internal("seal totp", e))?;
     // Store the pending secret but keep totp_enabled false until the first valid code.
-    users::set_totp(state.db.pool(), auth.id(), Some(&sealed), false).await?;
+    if !users::stage_totp(
+        state.db.pool(),
+        &auth.user,
+        &sealed,
+        &recovery_hashes(&setup.recovery_codes),
+    )
+    .await?
+    {
+        return Err(ApiError::conflict(
+            "Account security changed. Refresh and try again.",
+        ));
+    }
     Ok(Json(json!({
         "secret": setup.secret_base32,
         "otpauth_url": setup.otpauth_url,
@@ -792,6 +954,13 @@ pub async fn totp_enable(
     auth: AuthUser,
     Json(body): Json<TotpEnableBody>,
 ) -> ApiResult<Json<Value>> {
+    security_budget(&state, &auth).await?;
+    if auth.user.totp_enabled
+        || body.recovery_codes.len() != 10
+        || body.recovery_codes.iter().any(|c| c.len() > 64)
+    {
+        return Err(ApiError::conflict("Restart two-factor setup."));
+    }
     let sealed = auth
         .user
         .totp_secret_enc
@@ -804,20 +973,22 @@ pub async fn totp_enable(
     let b32 =
         String::from_utf8(secret.to_vec()).map_err(|_| ApiError::internal("totp", "bad secret"))?;
     let totp = Totp::from_base32(&b32).ok_or_else(|| ApiError::internal("totp", "bad secret"))?;
-    if !totp.verify(&body.code) {
+    let Some(step) = totp
+        .verify_step(&body.code)
+        .filter(|_| body.code.len() == 6)
+    else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "INVALID_2FA",
             "That code is not valid.",
         ));
+    };
+    let hashes = recovery_hashes(&body.recovery_codes);
+    if !users::activate_totp(state.db.pool(), &auth.user, &hashes, step).await? {
+        return Err(ApiError::conflict(
+            "Setup changed. Start two-factor setup again.",
+        ));
     }
-    users::set_totp(state.db.pool(), auth.id(), Some(sealed), true).await?;
-    let hashes: Vec<String> = body
-        .recovery_codes
-        .iter()
-        .map(|c| hex::encode(hash_token(c.trim())))
-        .collect();
-    users::set_recovery_hashes(state.db.pool(), auth.id(), &hashes).await?;
     audit(
         &state,
         Some(auth.id()),
@@ -844,7 +1015,8 @@ pub async fn totp_disable(
     auth: AuthUser,
     Json(body): Json<TotpDisableBody>,
 ) -> ApiResult<Json<Value>> {
-    match verify_password(&body.password, &auth.user.password_hash) {
+    security_budget(&state, &auth).await?;
+    match verify_password(&body.password, &auth.user.password_hash).await? {
         PasswordVerify::Ok => {}
         _ => {
             return Err(ApiError::new(
@@ -854,8 +1026,11 @@ pub async fn totp_disable(
             ))
         }
     }
-    users::set_totp(state.db.pool(), auth.id(), None, false).await?;
-    users::set_recovery_hashes(state.db.pool(), auth.id(), &[]).await?;
+    if !users::disable_totp(state.db.pool(), &auth.user).await? {
+        return Err(ApiError::conflict(
+            "Account security changed. Refresh and try again.",
+        ));
+    }
     audit(
         &state,
         Some(auth.id()),
@@ -885,6 +1060,8 @@ pub async fn create_token(
     Json(body): Json<CreateTokenBody>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::ApiTokenManage)?;
+    auth.require_session()?;
+    check_label("name", &body.name, 100)?;
     if body.name.trim().len() < 2 {
         return Err(ApiError::validation_one(
             "name",
@@ -893,7 +1070,10 @@ pub async fn create_token(
     }
 
     // A token may never grant more than the owner already has.
-    let requested = body.scopes.unwrap_or_else(|| vec!["*".into()]);
+    let requested = body.scopes.unwrap_or_else(|| vec!["vm:read".into()]);
+    if requested.len() > 32 {
+        return Err(ApiError::validation_one("scopes", "Too many scopes."));
+    }
     let allowed: Vec<String> = requested
         .into_iter()
         .filter(|s| {
@@ -921,15 +1101,27 @@ pub async fn create_token(
 
     let id = users::create_api_token(
         state.db.pool(),
-        auth.id(),
+        auth.session.as_ref().ok_or_else(ApiError::forbidden)?,
         body.name.trim(),
         &parts.prefix,
         &hash_token(&rendered),
         &allowed,
         expires_at,
     )
-    .await?;
+    .await?
+    .ok_or_else(ApiError::unauthenticated)?;
 
+    audit(
+        &state,
+        Some(auth.id()),
+        Some(&auth.user.role),
+        "account.token_created",
+        Some(("api_token", id.to_string())),
+        None,
+        None,
+        json!({"scopes":allowed,"expires_at":expires_at}),
+    )
+    .await;
     Ok(Json(json!({
         "id": id,
         "token": rendered,
@@ -943,6 +1135,11 @@ fn permission_from_str(s: &str) -> Option<Permission> {
     use Permission::*;
     [
         VmRead,
+        VmCredentials,
+        IpRequestWrite,
+        VmCreate,
+        VmDelete,
+        VmMigrate,
         VmPower,
         VmConsole,
         VmSnapshot,
@@ -969,6 +1166,7 @@ fn permission_from_str(s: &str) -> Option<Permission> {
 }
 
 pub async fn list_tokens(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
+    auth.require(Permission::ApiTokenManage)?;
     let rows = users::list_api_tokens(state.db.pool(), auth.id()).await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -988,10 +1186,22 @@ pub async fn revoke_token(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::ApiTokenManage)?;
     let ok = users::revoke_api_token(state.db.pool(), id, auth.id()).await?;
     if !ok {
         return Err(ApiError::not_found());
     }
+    audit(
+        &state,
+        Some(auth.id()),
+        Some(&auth.user.role),
+        "account.token_revoked",
+        Some(("api_token", id.to_string())),
+        None,
+        None,
+        json!({}),
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1009,6 +1219,7 @@ pub async fn add_ssh_key(
     Json(body): Json<AddKeyBody>,
 ) -> ApiResult<Json<Value>> {
     auth.require(Permission::SshKeyManage)?;
+    check_label("name", &body.name, 100)?;
     let key =
         validation::ssh_public_key(&body.public_key).map_err(|e| ApiError::validation(vec![e]))?;
     // Fingerprint: SHA-256 of the key body, base64 — the same format ssh-keygen shows.
@@ -1016,7 +1227,21 @@ pub async fn add_ssh_key(
     let body_part = key.split_whitespace().nth(1).unwrap_or("");
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     use sha2::Digest;
-    hasher.update(body_part.as_bytes());
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(body_part)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(body_part))
+        .map_err(|_| ApiError::validation_one("public_key", "Invalid SSH key encoding."))?;
+    let algorithm = key.split_whitespace().next().unwrap_or_default().as_bytes();
+    if decoded.len() < 4 + algorithm.len() + 4
+        || decoded[..4] != (algorithm.len() as u32).to_be_bytes()
+        || &decoded[4..4 + algorithm.len()] != algorithm
+    {
+        return Err(ApiError::validation_one(
+            "public_key",
+            "SSH key type does not match its data.",
+        ));
+    }
+    hasher.update(decoded);
     let fp = format!(
         "SHA256:{}",
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(hasher.finalize())
@@ -1032,6 +1257,7 @@ pub async fn list_ssh_keys(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::SshKeyManage)?;
     let rows = users::list_ssh_keys(state.db.pool(), auth.id()).await?;
     Ok(Json(json!({ "keys": rows })))
 }
@@ -1041,16 +1267,12 @@ pub async fn delete_ssh_key(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    auth.require(Permission::SshKeyManage)?;
     let ok = users::delete_ssh_key(state.db.pool(), id, auth.id()).await?;
     if !ok {
         return Err(ApiError::not_found());
     }
     Ok(Json(json!({ "ok": true })))
-}
-
-/// Re-exported so the console route can sign tickets without duplicating the format.
-pub fn console_ticket(key: &[u8; 32], vm: &str, user: &str, ttl: i64) -> String {
-    sign_console_ticket(key, vm, user, Utc::now().timestamp() + ttl)
 }
 
 #[cfg(test)]

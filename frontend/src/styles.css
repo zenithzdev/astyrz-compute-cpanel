@@ -40,20 +40,20 @@
      modifiers (bg-ok/10) keep working through the CSS variables. */
   color-scheme: dark;
 
-  --c-canvas: 10 11 13;
-  --c-side: 13 14 17;
-  --c-panel: 19 20 24;
-  --c-raised: 26 28 33;
-  --c-hover: 33 35 41;
-  --c-line: 35 37 44;
-  --c-line-strong: 54 57 66;
-  --c-ink: 238 240 244;
-  --c-muted: 178 182 192;
-  --c-dim: 142 147 158;
-  --c-accent: 148 130 242;
-  --c-accent-hi: 166 150 247;
-  --c-accent-ink: 194 183 250;
-  --c-accent-soft: 32 28 49;
+  --c-canvas: 9 9 11;
+  --c-side: 13 13 15;
+  --c-panel: 20 20 23;
+  --c-raised: 28 28 32;
+  --c-hover: 37 37 42;
+  --c-line: 43 43 48;
+  --c-line-strong: 69 69 77;
+  --c-ink: 250 250 250;
+  --c-muted: 190 190 198;
+  --c-dim: 159 159 171;
+  --c-accent: 180 151 255;
+  --c-accent-hi: 197 176 255;
+  --c-accent-ink: 211 193 255;
+  --c-accent-soft: 44 33 68;
   --c-ok: 76 196 107;
   --c-warn: 226 163 74;
   --c-bad: 255 107 94;
@@ -84,14 +84,14 @@
   --c-line-strong: 210 212 219;
   --c-ink: 23 24 28;
   --c-muted: 82 86 96;
-  --c-dim: 112 117 128;
-  --c-accent: 126 90 226;
-  --c-accent-hi: 107 73 209;
-  --c-accent-ink: 99 55 206;
+  --c-dim: 94 94 107;
+  --c-accent: 103 55 198;
+  --c-accent-hi: 83 42 171;
+  --c-accent-ink: 88 43 181;
   --c-accent-soft: 242 237 253;
-  --c-ok: 24 122 51;
+  --c-ok: 20 105 48;
   --c-warn: 143 80 0;
-  --c-bad: 200 42 32;
+  --c-bad: 177 36 32;
   --c-on-accent: 255 255 255;
 
   --wash: rgba(126, 90, 226, 0.05);
@@ -130,8 +130,8 @@ body {
 }
 
 *:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ring-outer), 0 0 0 4px rgba(126, 90, 226, 0.55);
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 2px;
   border-radius: 6px;
 }
 
@@ -163,6 +163,47 @@ body {
 
 .display-title {
   color: rgb(var(--c-ink));
+  overflow-wrap: anywhere;
+}
+
+.auth-shell .bubble-card {
+  box-shadow: var(--shadow-lift);
+}
+
+.auth-shell input,
+.auth-shell button[type='submit'] {
+  min-height: 44px;
+}
+
+.server-grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 307px), 1fr));
+}
+
+.panel-link {
+  @apply inline-flex min-h-[38px] items-center justify-center gap-2 rounded-md border border-line-strong bg-raised px-3.5 text-[13.5px] font-medium text-ink transition-colors hover:bg-hover max-sm:min-h-11;
+}
+.panel-link-primary {
+  @apply border-transparent bg-accent text-on-accent hover:bg-accentHi;
+}
+.panel-link-quiet {
+  @apply min-h-8 border-transparent bg-transparent px-2 text-[13px] text-muted hover:text-ink;
+}
+
+main, [role='dialog'] {
+  overflow-wrap: anywhere;
+}
+input, select, textarea, .skeleton {
+  max-width: 100%;
+}
+@media (max-width: 639px) {
+  input:not([type='checkbox']):not([type='radio']), textarea, select {
+    font-size: 16px;
+  }
+  .panel-link-quiet {
+    min-height: 44px;
+  }
 }
 
 .bubble-icon {

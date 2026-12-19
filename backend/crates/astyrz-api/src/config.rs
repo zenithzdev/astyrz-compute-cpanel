@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub database_url: String,
@@ -33,6 +33,16 @@ pub struct Config {
     pub rate_limit_auth_per_min: u32,
 }
 
+fn switch(value: Option<String>, default: bool) -> bool {
+    match value {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => default,
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
@@ -53,6 +63,18 @@ impl Config {
             }
         });
 
+        let public = url::Url::parse(&public_url).map_err(|_| "Invalid ASTYRZ_PUBLIC_URL")?;
+        if !matches!(public.scheme(), "http" | "https")
+            || !public.username().is_empty()
+            || public.password().is_some()
+            || public.query().is_some()
+            || public.fragment().is_some()
+        {
+            return Err(
+                "ASTYRZ_PUBLIC_URL must be an HTTP(S) URL without credentials, query or fragment"
+                    .into(),
+            );
+        }
         let cookie_secure = match get("ASTYRZ_COOKIE_SECURE").as_deref() {
             Some("0") | Some("false") => false,
             Some("1") | Some("true") => true,
@@ -70,24 +92,20 @@ impl Config {
             cookie_secure,
             session_ttl_hours: get("ASTYRZ_SESSION_TTL_HOURS")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(12 * 7),
+                .unwrap_or(12 * 7)
+                .clamp(1, 24 * 365),
             secret_key_file: get("ASTYRZ_KEY_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/etc/astyrz/panel.key")),
             secret_key_b64: get("ASTYRZ_SECRET_KEY"),
             console_ticket_ttl_secs: get("ASTYRZ_CONSOLE_TTL")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(60),
+                .unwrap_or(60)
+                .clamp(1, 300),
             static_dir: get("ASTYRZ_STATIC_DIR").map(PathBuf::from),
-            behind_proxy: get("ASTYRZ_BEHIND_PROXY")
-                .map(|v| v != "0")
-                .unwrap_or(false),
-            allow_registration: get("ASTYRZ_ALLOW_REGISTRATION")
-                .map(|v| v != "0")
-                .unwrap_or(true),
-            purge_unlisted: get("ASTYRZ_PURGE_UNLISTED")
-                .map(|v| v != "0")
-                .unwrap_or(false),
+            behind_proxy: switch(get("ASTYRZ_BEHIND_PROXY"), false),
+            allow_registration: switch(get("ASTYRZ_ALLOW_REGISTRATION"), true),
+            purge_unlisted: switch(get("ASTYRZ_PURGE_UNLISTED"), false),
             email_allowlist: get("ASTYRZ_EMAIL_ALLOWLIST")
                 .map(|v| {
                     v.split(',')
@@ -117,8 +135,10 @@ impl Config {
             let _ = b;
             return decode_key(raw);
         }
-        if let Ok(raw) = std::fs::read_to_string(&self.secret_key_file) {
-            return decode_key(raw.trim());
+        match std::fs::read_to_string(&self.secret_key_file) {
+            Ok(raw) => return decode_key(raw.trim()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot read panel key: {e}")),
         }
         // First run: generate and persist with 0600.
         let mut key = [0u8; 32];
@@ -129,17 +149,20 @@ impl Config {
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         let encoded = hex::encode(key);
-        std::fs::write(&self.secret_key_file, &encoded)
-            .map_err(|e| format!("cannot write {}: {e}", self.secret_key_file.display()))?;
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &self.secret_key_file,
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .map_err(|e| format!("cannot chmod the key file: {e}"))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options
+            .open(&self.secret_key_file)
+            .map_err(|e| format!("Cannot create panel key: {e}"))?;
+        file.write_all(encoded.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("Cannot persist panel key: {e}"))?;
         Ok(key)
     }
 }
@@ -184,8 +207,6 @@ mod tests {
         assert!(decode_key("abcd").is_err());
         assert!(decode_key(&"zz".repeat(32)).is_err());
     }
-    use super::*;
-
     fn cfg(list: &[&str]) -> Config {
         Config {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -207,6 +228,15 @@ mod tests {
             rate_limit_per_min: 600,
             rate_limit_auth_per_min: 30,
         }
+    }
+
+    #[test]
+    fn destructive_flags_require_explicit_opt_in() {
+        for value in ["false", "0", "no", "typo"] {
+            assert!(!switch(Some(value.into()), false));
+        }
+        assert!(!switch(None, false));
+        assert!(switch(Some("true".into()), false));
     }
 
     #[test]
@@ -241,5 +271,4 @@ impl Config {
             }
         })
     }
-
 }

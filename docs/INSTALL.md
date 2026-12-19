@@ -19,13 +19,13 @@ Browser ──HTTPS──▶ nginx (panel host) ──▶ 127.0.0.1:8090  Rust A
 
 ```bash
 # as root on a fresh VPS
-apt-get update && apt-get install -y curl git
-git clone https://github.com/zenithzdev/astyrz-compute-cpanel.git
-cd astyrz-compute-cpanel
-sudo bash installer/requirements.sh     # read-only pre-flight check
+curl -fsSL https://raw.githubusercontent.com/zenithzdev/astyrz-compute-cpanel/main/install.sh \
+  | sudo bash -s -- --domain panel.example.com --email you@example.com
 ```
 
-The requirements script prints a table. Fix anything marked `fail` before continuing.
+The bootstrap downloads the source into `/opt/astyrz-source`, runs the read-only requirements
+checks, and then starts the full installer. To install a branch or tag explicitly, add
+`--ref <branch-or-tag>`.
 
 Create the DNS record now if you want a certificate in the same run:
 

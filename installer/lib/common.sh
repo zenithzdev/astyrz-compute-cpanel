@@ -73,50 +73,116 @@ require_root() {
 }
 
 # True when this machine already has an ASTYRZ install created by this installer.
-owns_install() { [[ -f "${STATE_FILE}" ]]; }
+# A symlink is never accepted for the state file: state_set() writes it as root.
+owns_install() { [[ -f "${STATE_FILE}" && ! -L "${STATE_FILE}" ]]; }
+
+# Existing symlink components are rejected before any installer-managed path is written. This
+# prevents an apparently normal directory such as /var/lib/astyrz from redirecting writes into an
+# unrelated tree.
+guard_managed_path() {
+  local path="${1:-}" parent
+  [[ -n "${path}" ]] || die "managed path is empty"
+  [[ "${path}" == /* ]] || die "managed paths must be absolute"
+  path="${path%/}"; [[ -n "${path}" ]] || path="/"
+  while :; do
+    [[ ! -L "${path}" ]] ||
+      die "${path} is a symlink — refusing to modify a redirected installation"
+    [[ "${path}" == "/" ]] && break
+    parent="${path%/*}"; [[ -n "${parent}" ]] || parent="/"
+    path="${parent}"
+  done
+}
+
+guard_managed_file() {
+  local path="${1:-}"
+  [[ -n "${path}" ]] || die "managed file path is empty"
+  guard_managed_path "${path}"
+  if [[ -e "${path}" ]] && [[ "$(stat -c '%h' -- "${path}")" != "1" ]]; then
+    die "${path} has multiple hard links — refusing to overwrite a redirected file"
+  fi
+}
+
+guard_managed_paths() {
+  guard_managed_path "${APP_ROOT}"
+  guard_managed_path "${BIN_DIR}"
+  guard_managed_path "${WEB_DIR}"
+  guard_managed_path "${CONFIG_DIR}"
+  guard_managed_path "${DATA_DIR}"
+  guard_managed_path "${DATA_DIR}/uploads"
+  guard_managed_path "${LOG_DIR}"
+  guard_managed_path "${BACKUP_DIR}"
+}
+
+guard_managed_files() {
+  guard_managed_file "${STATE_FILE}"
+  guard_managed_file "${ENV_FILE}"
+  guard_managed_file "${KEY_FILE}"
+  guard_managed_file "${CONFIG_DIR}/db.pass"
+  guard_managed_file "${CONFIG_DIR}/instance-id"
+  guard_managed_file "${CONFIG_DIR}/admin.initial"
+  guard_managed_file "${BIN_PATH}"
+}
 
 # Refuse to run on a machine with an ASTYRZ installation we did not create.
 guard_foreign_install() {
+  guard_managed_paths
+  guard_managed_files
   if [[ -e "${CONFIG_DIR}" ]] && ! owns_install; then
     die "found ${CONFIG_DIR} without install.state — this is an existing installation this
      installer did not create. Refusing to modify it. If you are sure this host is disposable,
      move ${CONFIG_DIR} away yourself and re-run."
   fi
   if owns_install; then
-    # shellcheck disable=SC1090
-    . "${STATE_FILE}"
-    if [[ "${INSTALL_ROOT:-}" != "${APP_ROOT}" ]]; then
-      die "install.state belongs to ${INSTALL_ROOT}, not ${APP_ROOT}; refusing to continue"
+    local install_root
+    install_root="$(state_get INSTALL_ROOT)"
+    if [[ "${install_root}" != "${APP_ROOT}" ]]; then
+      die "install.state belongs to ${install_root:-an unknown root}, not ${APP_ROOT}; refusing to continue"
     fi
   fi
 }
 
 # Guard for data-affecting operations: the target must be ours.
 require_owned_install() {
+  guard_managed_paths
+  guard_managed_files
   owns_install || die "no installation created by this installer at ${CONFIG_DIR}; nothing to do"
-  # shellcheck disable=SC1090
-  . "${STATE_FILE}"
 }
 
 state_get() {
-  [[ -f "${STATE_FILE}" ]] || { echo ""; return; }
-  # shellcheck disable=SC1090
-  ( . "${STATE_FILE}"; printf '%s' "${!1:-}" )
+  local key="${1:-}" line
+  [[ "${key}" =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
+  [[ -f "${STATE_FILE}" && ! -L "${STATE_FILE}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in
+      "${key}"=*) printf '%s' "${line#*=}"; return 0 ;;
+    esac
+  done < "${STATE_FILE}"
 }
 
 state_set() {
   local key="$1" value="$2"
+  [[ "${key}" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "invalid installer state key"
+  [[ "${value}" != *$'\n'* && "${value}" != *$'\r'* ]] ||
+    die "installer state values cannot contain newlines"
   # 0750 root:astyrz — the service user must be able to traverse the directory to read its
   # key and env file; the files themselves stay 0600/0640.
   install -d -m 0750 -o root -g "${APP_GROUP}" "${CONFIG_DIR}"
   touch "${STATE_FILE}"; chmod 0600 "${STATE_FILE}"
-  if grep -qE "^${key}=" "${STATE_FILE}" 2>/dev/null; then
-    local tmp; tmp="$(mktemp)"
-    sed "s|^${key}=.*|${key}=${value}|" "${STATE_FILE}" > "${tmp}"
-    cat "${tmp}" > "${STATE_FILE}"; rm -f "${tmp}"
-  else
-    printf '%s=%s\n' "${key}" "${value}" >> "${STATE_FILE}"
-  fi
+  local tmp found=0 line
+  tmp="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
+  chmod 0600 "${tmp}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    case "${line}" in
+      "${key}"=*)
+        printf '%s=%s\n' "${key}" "${value}" >> "${tmp}"
+        found=1
+        ;;
+      *) printf '%s\n' "${line}" >> "${tmp}" ;;
+    esac
+  done < "${STATE_FILE}"
+  if (( ! found )); then printf '%s=%s\n' "${key}" "${value}" >> "${tmp}"; fi
+  mv -f -- "${tmp}" "${STATE_FILE}"
+  chmod 0600 "${STATE_FILE}"
 }
 
 # ---------------------------------------------------------------- platform
@@ -177,6 +243,49 @@ apt_refresh() {
 
 random_secret() { openssl rand -hex "${1:-32}"; }
 
+validate_pg_identifier() {
+  local value="${1:-}" label="${2:-PostgreSQL identifier}"
+  [[ "${value}" =~ ^[a-z_][a-z0-9_]{0,62}$ ]] ||
+    die "${label} must be lowercase letters, digits and underscores, starting with a letter or underscore"
+}
+
+validate_port() {
+  local value="${1:-}" label="${2:-port}"
+  [[ "${value}" =~ ^[0-9]+$ ]] && (( value >= 1 && value <= 65535 )) ||
+    die "${label} must be an integer from 1 to 65535"
+}
+
+validate_hostname() {
+  local value="${1:-}" label="${2:-hostname}" part
+  [[ "${#value}" -le 253 && "${value}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] ||
+    die "${label} must be a valid hostname"
+  [[ "${value}" != *..* ]] || die "${label} must not contain empty labels"
+  IFS='.' read -r -a parts <<< "${value}"
+  for part in "${parts[@]}"; do
+    [[ "${#part}" -le 63 && "${part}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] ||
+      die "${label} contains an invalid label"
+  done
+}
+
+validate_email() {
+  local value="${1:-}" label="${2:-email}"
+  [[ "${#value}" -le 320 && "${value}" =~ ^[^[:space:]@]+@[^[:space:]@]+[.][^[:space:]@]+$ ]] ||
+    die "${label} must be a valid email address"
+}
+
+validate_public_url() {
+  local value="${1:-}" host port
+  [[ "${value}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] ||
+    die "public URL must be an http(s) origin without a path or query string"
+  host="${value#*://}"
+  if [[ "${host}" == *:* ]]; then
+    port="${host##*:}"
+    host="${host%:*}"
+    validate_port "${port}" "public URL port"
+  fi
+  validate_hostname "${host}" "public URL host"
+}
+
 # URL-encode a value for use inside a postgres:// URL.
 urlencode() {
   local s="$1" out="" c i
@@ -201,10 +310,12 @@ instance_id() {
 psql_root() { sudo -u postgres psql -v ON_ERROR_STOP=1 -tAqc "$1"; }
 
 db_exists() {
+  validate_pg_identifier "${1}" "database name"
   [[ "$(psql_root "select count(*) from pg_database where datname = '${1}'")" == "1" ]]
 }
 
 role_exists() {
+  validate_pg_identifier "${1}" "database role"
   [[ "$(psql_root "select count(*) from pg_roles where rolname = '${1}'")" == "1" ]]
 }
 
@@ -215,4 +326,58 @@ wait_for_ready() {
     sleep 2
   done
   return 1
+}
+
+# Stage a backup archive in a fresh private directory after validating every member. The caller
+# must remove the returned directory. Extraction never happens directly in a live application
+# directory, and links/devices are rejected before staged content is copied anywhere.
+safe_archive_stage() {
+  local archive="${1:-}" expected_root="${2:-}" allow_empty="${3:-0}"
+  local list stage member bad
+  [[ -f "${archive}" && ! -L "${archive}" ]] || return 1
+  list="$(mktemp "${TMPDIR:-/tmp}/astyrz-archive-list.XXXXXX")" || return 1
+  if ! tar --list --file="${archive}" --gzip > "${list}" 2>/dev/null; then
+    rm -f -- "${list}"
+    return 1
+  fi
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/astyrz-archive.XXXXXX")" || {
+    rm -f -- "${list}"
+    return 1
+  }
+  while IFS= read -r member || [[ -n "${member}" ]]; do
+    [[ -n "${member}" ]] || continue
+    [[ "${member}" != /* && "${member}" != *$'\n'* ]] || {
+      rm -rf -- "${stage}"; rm -f -- "${list}"; return 1;
+    }
+    case "${member}" in
+      ../*|*/../*|*/..|..|*//*|./*|*/./*) rm -rf -- "${stage}"; rm -f -- "${list}"; return 1 ;;
+    esac
+    if [[ -n "${expected_root}" ]]; then
+      [[ "${member}" == "${expected_root}" || "${member}" == "${expected_root}/"* ]] || {
+        rm -rf -- "${stage}"; rm -f -- "${list}"; return 1;
+      }
+    else
+      case "${member}" in
+        panel.env|panel.key|install.state) ;;
+        *) rm -rf -- "${stage}"; rm -f -- "${list}"; return 1 ;;
+      esac
+    fi
+  done < "${list}"
+  if ! tar --extract --file="${archive}" --directory="${stage}" \
+      --no-same-owner --no-same-permissions --no-overwrite-dir 2>/dev/null; then
+    rm -rf -- "${stage}"; rm -f -- "${list}"; return 1
+  fi
+  bad="$(find "${stage}" -xdev \( ! -type f ! -type d \) -print -quit)"
+  if [[ -n "${bad}" ]]; then
+    rm -rf -- "${stage}"; rm -f -- "${list}"; return 1
+  fi
+  bad="$(find "${stage}" -xdev -type f -links +1 -print -quit)"
+  if [[ -n "${bad}" ]]; then
+    rm -rf -- "${stage}"; rm -f -- "${list}"; return 1
+  fi
+  if [[ -n "${expected_root}" && ! -d "${stage}/${expected_root}" && "${allow_empty}" != "1" ]]; then
+    rm -rf -- "${stage}"; rm -f -- "${list}"; return 1
+  fi
+  rm -f -- "${list}"
+  printf '%s' "${stage}"
 }

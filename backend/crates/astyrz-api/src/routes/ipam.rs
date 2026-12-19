@@ -15,10 +15,6 @@ use uuid::Uuid;
 
 const ADDRESS_STATUSES: [&str; 4] = ["free", "assigned", "reserved", "blocked"];
 
-fn addrs(pool: Option<&str>) -> Vec<String> {
-    pool.map(str::to_string).into_iter().collect()
-}
-
 // ---------------------------------------------------------------- customer
 
 pub async fn my_addresses(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
@@ -66,22 +62,19 @@ pub async fn create_request(
         }
     }
 
-    let open = store::list_requests(state.db.pool(), Some(auth.id()), Some("pending")).await?;
-    if open.iter().any(|r| r.server_id == vm.id) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "REQUEST_EXISTS",
-            "An address request for this server is already waiting for review.",
-        ));
+    let owner = vm
+        .customer_id
+        .ok_or_else(|| ApiError::conflict("Assign this server to a customer first."))?;
+    if owner != auth.id() {
+        auth.require(Permission::CustomerAdmin)?;
     }
-
-    let req = store::create_request(state.db.pool(), auth.id(), vm.id, count, reason).await?;
+    let req = store::create_request(state.db.pool(), owner, vm.id, count, reason).await?;
     Ok((StatusCode::CREATED, Json(json!({ "request": req }))))
 }
 
 pub async fn my_requests(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Value>> {
     auth.require(Permission::VmNetworkRead)?;
-    let rows = store::list_requests(state.db.pool(), auth.tenant_filter(), None).await?;
+    let rows = store::list_requests(state.db.pool(), auth.account_filter(), None).await?;
     Ok(Json(json!({ "requests": rows })))
 }
 
@@ -151,15 +144,32 @@ pub async fn create_pool(
         }
     }
 
+    let dns = body.dns.as_deref().unwrap_or_default();
+    if dns.len() > 8
+        || dns
+            .iter()
+            .any(|addr| addr.parse::<std::net::IpAddr>().is_err())
+    {
+        return Err(ApiError::validation_one(
+            "dns",
+            "Use up to eight valid IP addresses.",
+        ));
+    }
+    if body.vlan.is_some_and(|v| !(0..=4094).contains(&v)) {
+        return Err(ApiError::validation_one(
+            "vlan",
+            "Use a VLAN from 0 to 4094.",
+        ));
+    }
     let id = store::create_pool(
         state.db.pool(),
         name,
         &parsed,
-        body.gateway.as_deref(),
-        &addrs(None)
-            .into_iter()
-            .chain(body.dns.clone().unwrap_or_default())
-            .collect::<Vec<_>>(),
+        body.gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        dns,
         body.vlan,
         body.is_public.unwrap_or(true),
         body.notes.as_deref(),
@@ -224,7 +234,10 @@ pub async fn allocate(
         ApiError::validation_one("server_id", "Assign the server to a customer first")
     })?;
 
-    match store::allocate_for_vm(
+    if body.family.is_some_and(|f| !matches!(f, 4 | 6)) {
+        return Err(ApiError::validation_one("family", "Choose IPv4 or IPv6."));
+    }
+    let addr = store::allocate_for_vm(
         state.db.pool(),
         vm.id,
         customer_id,
@@ -233,35 +246,22 @@ pub async fn allocate(
         Some(auth.id()),
         body.note.as_deref(),
     )
-    .await
-    {
-        Ok(addr) => {
-            let _ = astyrz_store::platform::audit(
-                state.db.pool(),
-                astyrz_store::platform::AuditEntry {
-                    actor_id: Some(auth.id()),
-                    actor_role: Some(auth.principal.role.as_str()),
-                    action: "ip.allocate",
-                    target_type: Some("vm"),
-                    target_id: Some(vm.id.to_string()),
-                    ip: None,
-                    request_id: None,
-                    metadata: json!({ "address": addr.address, "pool_id": addr.pool_id }),
-                },
-            )
-            .await;
-            Ok((StatusCode::CREATED, Json(json!({ "address": addr }))))
-        }
-        Err(store::AllocError::Exhausted) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "POOL_EXHAUSTED",
-            "No free address is available in that range.",
-        )),
-        Err(store::AllocError::Store(e)) => {
-            tracing::error!(error = %e, "ip allocation failed");
-            Err(ApiError::internal("ip allocation", e))
-        }
-    }
+    .await?;
+    let _ = astyrz_store::platform::audit(
+        state.db.pool(),
+        astyrz_store::platform::AuditEntry {
+            actor_id: Some(auth.id()),
+            actor_role: Some(auth.principal.role.as_str()),
+            action: "ip.allocate",
+            target_type: Some("vm"),
+            target_id: Some(vm.id.to_string()),
+            ip: None,
+            request_id: None,
+            metadata: json!({ "address": addr.address, "pool_id": addr.pool_id }),
+        },
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(json!({ "address": addr }))))
 }
 
 pub async fn release(
@@ -396,52 +396,21 @@ pub async fn decide_request(
         ));
     }
 
-    let pending = store::list_requests(state.db.pool(), None, Some("pending")).await?;
-    let req = pending.iter().find(|r| r.id == id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            "ALREADY_DECIDED",
-            "This request is not pending.",
-        )
-    })?;
-
-    let mut allocated = Vec::new();
-    if status == "approved" {
-        for _ in 0..req.count {
-            match store::allocate_for_vm(
-                state.db.pool(),
-                req.server_id,
-                req.customer_id,
-                body.pool_id,
-                None,
-                Some(auth.id()),
-                Some("granted from customer request"),
-            )
-            .await
-            {
-                Ok(a) => allocated.push(a),
-                Err(store::AllocError::Exhausted) => {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "POOL_EXHAUSTED",
-                        "Not enough free addresses to grant this request.",
-                    ))
-                }
-                Err(store::AllocError::Store(e)) => {
-                    return Err(ApiError::internal("ip allocation", e))
-                }
-            }
-        }
-    }
-
-    let updated = store::decide_request(
+    let (updated, allocated) = store::decide_request(
         state.db.pool(),
         id,
         &status,
         body.note.as_deref(),
         auth.id(),
+        body.pool_id,
     )
     .await?
-    .ok_or_else(ApiError::not_found)?;
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "ALREADY_DECIDED",
+            "This request is no longer pending for this account.",
+        )
+    })?;
     Ok(Json(json!({ "request": updated, "allocated": allocated })))
 }

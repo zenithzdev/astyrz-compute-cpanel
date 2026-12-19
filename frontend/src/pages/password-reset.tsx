@@ -1,9 +1,58 @@
-import { useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import { ArrowLeft, CheckCircle2, KeyRound } from 'lucide-react'
 import { api, ApiFailure } from '../lib/api'
 import { Button, ErrorNote, Field, Input } from '../ui'
 import { AuthShell } from './auth-shell'
+import { useSession } from '../lib/session'
+
+// New links keep the token out of HTTP request URLs and reverse-proxy access logs.
+// Accept existing query links too and remove either form from the history entry.
+function useMailToken() {
+  // A new link can be a fragment-only navigation in an already open reset tab.
+  const { hash, search } = useLocation()
+  const token = new URLSearchParams(hash.slice(1)).get('token')
+    ?? new URLSearchParams(search).get('token') ?? ''
+  useEffect(() => {
+    if (token) history.replaceState(history.state, '', window.location.pathname)
+  }, [token, hash, search])
+  return token
+}
+
+export function VerifyEmailPage() {
+  const token = useMailToken()
+  return <VerifyForm key={token} token={token} />
+}
+
+function VerifyForm({ token }: { token: string }) {
+  const { user, refresh } = useSession()
+  const [done, setDone] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function confirm() {
+    setBusy(true)
+    setError('')
+    try {
+      await api.post('/auth/email/verify', { token })
+      setDone(true)
+      if (user) await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not verify your address.')
+    } finally { setBusy(false) }
+  }
+  return (
+    <AuthShell>
+      <div className="bubble-card space-y-5 rounded-xl3 p-6 sm:p-8">
+        <h1 className="text-2xl font-semibold">{done ? 'Email verified' : 'Verify your email'}</h1>
+        {error && <ErrorNote>{error}</ErrorNote>}
+        {!done && (token
+          ? <Button variant="primary" full loading={busy} onClick={confirm}>Confirm email address</Button>
+          : <ErrorNote>This verification link is incomplete. Request a new one from Account.</ErrorNote>)}
+        <Link className="block text-accentInk underline" to={user ? '/account' : '/login'}>{user ? 'Return to account' : 'Sign in'}</Link>
+      </div>
+    </AuthShell>
+  )
+}
 
 function errorText(e: unknown) {
   if (e instanceof ApiFailure) {
@@ -98,8 +147,12 @@ export function ForgotPasswordPage() {
 }
 
 export function ResetPasswordPage() {
-  const [params] = useSearchParams()
-  const token = params.get('token') ?? ''
+  const token = useMailToken()
+  return <ResetForm key={token} token={token} />
+}
+
+function ResetForm({ token }: { token: string }) {
+  const { refresh } = useSession()
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
@@ -120,7 +173,10 @@ export function ResetPasswordPage() {
     setBusy(true)
     try {
       await api.post('/auth/password/reset', { token, password })
+      setPassword('')
+      setConfirm('')
       setDone(true)
+      await refresh()
     } catch (err) {
       setError(errorText(err))
     } finally {
@@ -142,9 +198,7 @@ export function ResetPasswordPage() {
             <p className="mt-2 text-[13.5px] leading-relaxed text-muted">
               Every existing session was signed out. Use your new password to sign in.
             </p>
-            <Link to="/login" className="mt-6 inline-block">
-              <Button variant="primary">Continue to sign in</Button>
-            </Link>
+            <Link to="/login" className="panel-link panel-link-primary mt-6">Continue to sign in</Link>
           </div>
         ) : (
           <>
@@ -152,7 +206,7 @@ export function ResetPasswordPage() {
               Choose a new password
             </h1>
             <p className="mt-2 text-[13.5px] leading-relaxed text-muted">
-              Signing in with it will revoke every other active session.
+              Resetting your password signs out all sessions and revokes API tokens.
             </p>
             {!token && (
               <div className="mt-5">

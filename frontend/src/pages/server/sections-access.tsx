@@ -33,6 +33,16 @@ export function CredentialsSection() {
   const [busy, setBusy] = useState(false)
   const [dialog, setDialog] = useState<'rotate' | 'set' | null>(null)
   const [manual, setManual] = useState('')
+  useEffect(() => {
+    if (!revealed) return
+    const hide = () => setRevealed(null)
+    const timer = window.setTimeout(hide, 30000)
+    document.addEventListener('visibilitychange', hide)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', hide)
+    }
+  }, [revealed])
 
   const load = useCallback(async () => {
     try {
@@ -76,7 +86,7 @@ export function CredentialsSection() {
     }
   }
 
-  if (!meta) return <Skeleton className="h-40 w-full" />
+  if (!meta) return error ? <ErrorNote>{error}</ErrorNote> : <Skeleton className="h-40 w-full" />
 
   const known = meta.credential?.known ?? false
   const agent = meta.guest_agent.reachable
@@ -98,9 +108,11 @@ export function CredentialsSection() {
                 <span className="flex items-center gap-2">
                   <code className="font-mono text-[12.5px] text-ink">{revealed}</code>
                   <button
-                    onClick={() => {
-                      void navigator.clipboard.writeText(revealed)
-                      toast('Copied', 'ok')
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(revealed)
+                        toast('Copied', 'ok')
+                      } catch { toast('Clipboard unavailable. Copy the password manually.', 'bad') }
                     }}
                     className="text-dim hover:text-ink"
                     aria-label="Copy password"
@@ -158,7 +170,7 @@ export function CredentialsSection() {
         )}
       </Card>
 
-      <Modal open={dialog !== null} onClose={() => setDialog(null)} title={dialog === 'set' ? 'Set root password' : 'Generate a new root password'}>
+      <Modal open={dialog !== null} onClose={() => { setDialog(null); setManual('') }} title={dialog === 'set' ? 'Set root password' : 'Generate a new root password'}>
         <div className="space-y-3">
           <p className="text-[12.5px] leading-relaxed text-muted">
             {dialog === 'set'
@@ -167,11 +179,11 @@ export function CredentialsSection() {
           </p>
           {dialog === 'set' && (
             <Field label="New password" hint="at least 12 characters, mixed classes">
-              <Input type="text" value={manual} onChange={(e) => setManual(e.target.value)} className="font-mono" />
+              <Input type="password" autoComplete="new-password" value={manual} onChange={(e) => setManual(e.target.value)} className="font-mono" />
             </Field>
           )}
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={() => setDialog(null)}>
+            <Button variant="ghost" onClick={() => { setDialog(null); setManual('') }}>
               Cancel
             </Button>
             <Button

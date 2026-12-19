@@ -27,6 +27,7 @@ pub struct AuthUser {
     pub principal: Principal,
     /// Present only for cookie sessions; used by logout / "revoke this device".
     pub session: Option<SessionRow>,
+    pub token_id: Option<Uuid>,
 }
 
 impl AuthUser {
@@ -35,6 +36,43 @@ impl AuthUser {
     }
     pub fn is_admin(&self) -> bool {
         self.principal.is_admin()
+    }
+
+    pub fn require_session(&self) -> Result<(), ApiError> {
+        self.session
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(ApiError::forbidden)
+    }
+
+    /// Close long-lived feeds when the account, credential or VM assignment changes.
+    pub async fn supervise(
+        &self,
+        state: &AppState,
+        vm: Option<Uuid>,
+        stream: impl std::future::Future<Output = ()>,
+    ) {
+        tokio::pin!(stream);
+        loop {
+            tokio::select! {
+                _ = &mut stream => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            }
+            let check = sqlx::query_scalar::<_, bool>(
+                "select exists(select from users u where u.id=$1 and u.status='active' and u.role=$2
+                 and (exists(select from sessions s where s.id=$3 and s.user_id=u.id and s.revoked_at is null and s.expires_at>now())
+                    or exists(select from api_tokens t where t.id=$4 and t.user_id=u.id and t.revoked_at is null
+                               and (t.expires_at is null or t.expires_at>now()) and t.scopes=$5))
+                 and ($6::uuid is null or exists(select from vms v where v.id=$6 and (u.role='admin' or v.customer_id=u.id))))"
+            ).bind(self.id()).bind(&self.user.role).bind(self.principal.session_id)
+                .bind(self.token_id).bind(self.principal.scopes.as_deref()).bind(vm).fetch_one(state.db.pool());
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), check).await,
+                Ok(Ok(true))
+            ) {
+                break;
+            }
+        }
     }
 
     /// Permission check that produces the right error instead of a bare bool.
@@ -68,6 +106,12 @@ impl AuthUser {
         } else {
             Some(self.user.id)
         }
+    }
+
+    /// Account scopes alone never authorize acting on a different customer's
+    /// invoices, support threads or service requests, even on a staff token.
+    pub fn account_filter(&self) -> Option<Uuid> {
+        (!self.principal.can(Permission::CustomerAdmin)).then(|| self.id())
     }
 }
 
@@ -131,11 +175,15 @@ impl FromRequestParts<AppState> for AuthUser {
                 .await?
                 .ok_or_else(ApiError::unauthenticated)?;
 
-            let pool = state.db.pool().clone();
-            let id = row.id;
-            tokio::spawn(async move {
-                let _ = astyrz_store::users::touch_api_token(&pool, id).await;
-            });
+            if user.status != "active" || user.role != row.role {
+                return Err(ApiError::unauthenticated());
+            }
+            if row
+                .last_used_at
+                .is_none_or(|t| t < chrono::Utc::now() - chrono::Duration::minutes(1))
+            {
+                let _ = astyrz_store::users::touch_api_token(state.db.pool(), row.id).await;
+            }
 
             return Ok(AuthUser {
                 user,
@@ -146,15 +194,18 @@ impl FromRequestParts<AppState> for AuthUser {
                     session_id: None,
                 },
                 session: None,
+                token_id: Some(row.id),
             });
         }
 
         // 2) Session cookie.
         let raw = cookie_value(parts, SESSION_COOKIE).ok_or_else(ApiError::unauthenticated)?;
-        let hash = hash_token(raw);
-        let session = astyrz_store::users::find_session(state.db.pool(), &hash)
-            .await?
-            .ok_or_else(ApiError::unauthenticated)?;
+        let session = match parts.extensions.get::<SessionRow>() {
+            Some(checked) => checked.clone(),
+            None => astyrz_store::users::find_session(state.db.pool(), &hash_token(raw))
+                .await?
+                .ok_or_else(ApiError::unauthenticated)?,
+        };
 
         if session.status != "active" {
             return Err(ApiError::new(
@@ -169,11 +220,12 @@ impl FromRequestParts<AppState> for AuthUser {
             .await?
             .ok_or_else(ApiError::unauthenticated)?;
 
-        let pool = state.db.pool().clone();
-        let sid = session.id;
-        tokio::spawn(async move {
-            let _ = astyrz_store::users::touch_session(&pool, sid).await;
-        });
+        if user.status != "active" || user.role != session.role {
+            return Err(ApiError::unauthenticated());
+        }
+        if session.last_seen_at < chrono::Utc::now() - chrono::Duration::minutes(1) {
+            let _ = astyrz_store::users::touch_session(state.db.pool(), session.id).await;
+        }
 
         Ok(AuthUser {
             principal: Principal {
@@ -184,6 +236,7 @@ impl FromRequestParts<AppState> for AuthUser {
             },
             user,
             session: Some(session),
+            token_id: None,
         })
     }
 }
@@ -206,70 +259,30 @@ impl FromRequestParts<AppState> for AdminUser {
     }
 }
 
-/// Optional auth, for endpoints that behave differently when signed in (e.g. /health).
-pub struct MaybeAuth(pub Option<AuthUser>);
-
-impl FromRequestParts<AppState> for MaybeAuth {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        match AuthUser::from_request_parts(parts, state).await {
-            Ok(a) => Ok(MaybeAuth(Some(a))),
-            Err(e) if e.status == StatusCode::UNAUTHORIZED => Ok(MaybeAuth(None)),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// Client IP and user agent, respecting `X-Forwarded-For` only when configured to.
-pub fn client_ip(parts: &Parts, behind_proxy: bool) -> Option<String> {
-    if behind_proxy {
-        if let Some(fwd) = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(first) = fwd.split(',').next() {
-                let ip = first.trim();
-                if !ip.is_empty() {
-                    return Some(ip.to_string());
-                }
-            }
-        }
-    }
-    parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
-}
-
-/// Same logic as [`client_ip`] but for handlers that only have a `HeaderMap`.
+/// One trusted ingress: nginx appends the actual peer on the right. Reject ambiguous
+/// duplicate fields and never use a client-supplied prefix for throttling or audit.
 pub fn client_ip_from_headers(
     headers: &axum::http::HeaderMap,
     behind_proxy: bool,
 ) -> Option<String> {
-    if behind_proxy {
-        if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = fwd.split(',').next() {
-                let ip = first.trim();
-                if !ip.is_empty() {
-                    return Some(ip.to_string());
-                }
-            }
-        }
+    if !behind_proxy {
+        return None;
     }
-    None
-}
-
-pub fn user_agent(parts: &Parts) -> Option<String> {
-    parts
-        .headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.chars().take(300).collect())
+    let mut values = headers.get_all("x-forwarded-for").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(
+        value
+            .rsplit(',')
+            .next()?
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()?
+            .to_canonical()
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -283,6 +296,18 @@ mod tests {
             req = req.header(*k, *v);
         }
         req.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn single_proxy_only_trusts_appended_peer() {
+        let h = parts_with(&[("x-forwarded-for", "untrusted, 2001:db8:0::1")]).headers;
+        assert_eq!(
+            client_ip_from_headers(&h, true).as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(client_ip_from_headers(&h, false), None);
+        let h = parts_with(&[("x-forwarded-for", "203.0.113.9, invalid")]).headers;
+        assert_eq!(client_ip_from_headers(&h, true), None);
     }
 
     #[test]
@@ -337,6 +362,7 @@ mod tests {
                 session_id: None,
             },
             session: None,
+            token_id: None,
         };
 
         let customer = user(me, Role::Customer);

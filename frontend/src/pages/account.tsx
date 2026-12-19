@@ -91,6 +91,7 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
   const [setup, setSetup] = useState<{ secret: string; otpauth_url: string; recovery_codes: string[] } | null>(null)
   const [code, setCode] = useState('')
   const [note, setNote] = useState<string | null>(null)
+  const [verification, setVerification] = useState<'idle' | 'sending' | 'queued'>('idle')
   const [disableOpen, setDisableOpen] = useState(false)
   const [confirmPw, setConfirmPw] = useState('')
   const [busy, setBusy] = useState(false)
@@ -99,8 +100,8 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
     try {
       const d = await api.get<{ sessions: SessionRow[] }>('/me/sessions')
       setSessions(d.sessions)
-    } catch {
-      setSessions([])
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Could not load active sessions.')
     }
   }, [])
 
@@ -186,6 +187,22 @@ function SecurityTab({ onError, onChange }: { onError: (s: string | null) => voi
             { label: 'Last sign-in', value: fmt.date(me!.user.last_login_at) },
           ]}
         />
+        {!me!.user.email_verified && (
+          <div className="mt-4">
+            {verification === 'queued' ? <p role="status" className="text-sm text-muted">Verification requested. Check your inbox.</p> :
+              <Button loading={verification === 'sending'} onClick={async () => {
+                setVerification('sending')
+                onError(null)
+                try {
+                  await api.post('/me/email/verify-request')
+                  setVerification('queued')
+                } catch (e) {
+                  setVerification('idle')
+                  onError(e instanceof Error ? e.message : 'Could not request verification.')
+                }
+              }}>Send verification email</Button>}
+          </div>
+        )}
       </Card>
 
       <Card>
@@ -356,7 +373,8 @@ function TokensTab({ onError }: { onError: (s: string | null) => void }) {
   const [rows, setRows] = useState<TokenRow[] | null>(null)
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
-  const [scopes, setScopes] = useState('vm:read,vm:power')
+  const [scopes, setScopes] = useState('vm:read')
+  const [days, setDays] = useState('30')
   const [created, setCreated] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -443,6 +461,7 @@ function TokensTab({ onError }: { onError: (s: string | null) => void }) {
                     const r = await api.post<{ token: string }>('/me/tokens', {
                       name,
                       scopes: scopes.split(',').map((s) => s.trim()).filter(Boolean),
+                      expires_in_days: Number(days),
                     })
                     setCreated(r.token)
                   } catch (e) {
@@ -470,6 +489,11 @@ function TokensTab({ onError }: { onError: (s: string | null) => void }) {
             </Field>
             <Field label="Scopes" hint="Comma separated, e.g. vm:read,vm:power,vm:console">
               <Input value={scopes} onChange={(e) => setScopes(e.target.value)} />
+            </Field>
+            <Field label="Expires after">
+              <select className="h-10 w-full rounded-md border border-line-strong bg-raised px-3 text-ink" value={days} onChange={e => setDays(e.target.value)}>
+                {[7, 30, 90, 365].map(n => <option key={n} value={n}>{n} days</option>)}
+              </select>
             </Field>
           </div>
         )}

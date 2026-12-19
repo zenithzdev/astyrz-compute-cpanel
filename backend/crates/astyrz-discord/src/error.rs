@@ -19,7 +19,7 @@ pub enum DiscordError {
     #[error("the Discord authorization was revoked or expired")]
     InvalidGrant,
 
-    #[error("Discord denied the operation: {0}")]
+    #[error("Discord denied the operation")]
     Forbidden(String),
 
     #[error("the Discord resource was not found")]
@@ -28,17 +28,17 @@ pub enum DiscordError {
     #[error("Discord rate limit hit")]
     RateLimited { retry_after_ms: u64, global: bool },
 
-    #[error("Discord API error {status} ({code}): {message}")]
+    #[error("Discord API rejected the request")]
     Api {
         status: u16,
         code: i32,
         message: String,
     },
 
-    #[error("unexpected Discord response: {0}")]
+    #[error("unexpected Discord response")]
     Protocol(String),
 
-    #[error("{0}")]
+    #[error("Discord operation conflict")]
     Conflict(String),
 }
 
@@ -82,24 +82,24 @@ impl DiscordError {
         }
     }
 
-    /// Message stored alongside the code. Never contains a token.
+    /// Stable message stored alongside the code. Upstream response bodies are deliberately not
+    /// persisted: they may contain request details, provider implementation text or user data.
     pub fn safe_message(&self) -> String {
         match self {
-            DiscordError::Api {
-                status, message, ..
-            } => {
-                format!("Discord API {status}: {}", truncate(message, 240))
+            DiscordError::NotConfigured => "Discord integration is not configured.".into(),
+            DiscordError::Transport => "Discord could not be reached.".into(),
+            DiscordError::Unauthorized | DiscordError::InvalidGrant => {
+                "Discord authorization is no longer valid.".into()
             }
-            other => truncate(&other.to_string(), 240),
+            DiscordError::Forbidden(_) => "Discord denied the operation.".into(),
+            DiscordError::NotFound => "The Discord resource was not found.".into(),
+            DiscordError::RateLimited { .. } => "Discord rate limited the operation.".into(),
+            DiscordError::Api { .. } => "Discord rejected the request.".into(),
+            DiscordError::Protocol(_) => "Discord returned an unexpected response.".into(),
+            DiscordError::Conflict(_) => {
+                "The Discord operation conflicts with current state.".into()
+            }
         }
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max).collect()
     }
 }
 
@@ -127,5 +127,23 @@ impl From<astyrz_store::StoreError> for DiscordError {
                 DiscordError::Protocol("persistence error".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DiscordError;
+
+    #[test]
+    fn upstream_details_are_redacted_from_display_and_persistence() {
+        let secret = "discord-provider-body-with-secret";
+        let error = DiscordError::Api {
+            status: 500,
+            code: 7,
+            message: secret.into(),
+        };
+        assert!(!error.to_string().contains(secret));
+        assert!(!error.safe_message().contains(secret));
+        assert_eq!(error.safe_message(), "Discord rejected the request.");
     }
 }

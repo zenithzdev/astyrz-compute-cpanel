@@ -95,11 +95,12 @@ Rules:
 
 ## Authentication model
 
-* **Browser:** opaque session id in `__Host-astyrz_sid` (HttpOnly, Secure, SameSite=Lax),
-  server-side session row in Redis/MySQL with `expires_at`, rotation on privilege change.
+* **Browser:** opaque session id in the backwards-compatible `astyrz_session` cookie
+  (HttpOnly, SameSite=Lax, Secure when `ASTYRZ_COOKIE_SECURE=1`), with a server-side PostgreSQL
+  session row and `expires_at`.
 * **API:** `Authorization: Bearer astyrz_<prefix>_<secret>`; only `sha256(secret)` is stored;
   lookup by prefix, constant-time compare, `last_used_at` updated lazily.
-* **CSRF:** double-submit token on cookie-auth routes (`X-Astyrz-CSRF` header), not required
+* **CSRF:** double-submit token on cookie-auth routes (`X-CSRF-Token` header), not required
   for bearer requests.
 * Every handler that touches a server resolves it through `OwnedServer(id)` which returns
   `404` (not `403`) for foreign servers — no existence leak.

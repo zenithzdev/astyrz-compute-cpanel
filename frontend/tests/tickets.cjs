@@ -1,5 +1,8 @@
 const { chromium } = require('playwright')
 const BASE='http://127.0.0.1:8090'
+const CUSTOMER_EMAIL = process.env.E2E_CUSTOMER_EMAIL
+const CUSTOMER_PASSWORD = process.env.E2E_CUSTOMER_PASSWORD
+if (!CUSTOMER_EMAIL || !CUSTOMER_PASSWORD) throw new Error('E2E_CUSTOMER_EMAIL and E2E_CUSTOMER_PASSWORD are required')
 async function login(p, email, pw) {
   await p.goto(BASE+'/login', { waitUntil: 'domcontentloaded' })
   await p.fill('input[type=email]', email); await p.fill('input[type=password]', pw)
@@ -10,7 +13,7 @@ async function login(p, email, pw) {
   const b = await chromium.launch()
   const c = await b.newPage({ viewport:{width:1440,height:900}, deviceScaleFactor:2 })
   const errs=[]; c.on('pageerror', e=>errs.push(e.message))
-  await login(c, 'rivernode69@gmail.com', '7P2fTPt6J2g2mgfPwBjeF7nH-HaAi21OoWnMsjEi_Rg-VLCa9b3TElzVgdXPjSP76vJmyzKvbldm3c4tZM9k_vI')
+  await login(c, CUSTOMER_EMAIL, CUSTOMER_PASSWORD)
   await c.goto(BASE+'/support', { waitUntil:'domcontentloaded' })
   await c.waitForTimeout(1600)
   console.log('ticket rows visible:', await c.locator('main button').filter({ hasText: /Network drops/ }).count())
@@ -39,6 +42,6 @@ async function login(p, email, pw) {
   await a.waitForTimeout(1800)
   await a.screenshot({ path:'screenshots/v2/17-admin-tickets.png', fullPage:true })
   const adminText = await a.locator('main').innerText()
-  console.log('admin sees queue:', adminText.includes('rivernode69@gmail.com'), '| rows:', await a.locator('main button').count())
+  console.log('admin sees customer queue:', adminText.includes(CUSTOMER_EMAIL), '| rows:', await a.locator('main button').count())
   await b.close()
 })().catch(e => { console.error('FAILED', e.message); process.exit(1) })

@@ -22,6 +22,8 @@ import { api, type Vm, type VmList } from './lib/api'
 import { BrandMark, BrandRow } from './brand'
 import { NotificationBell } from './pages/notifications'
 import { PageFade } from './components/PageFade'
+import { toast, useDialogFocus } from './ui'
+import { usePoll } from './lib/poll'
 
 type NavItem = { to: string; label: string; icon: typeof Server; adminOnly?: boolean }
 
@@ -78,17 +80,9 @@ export function AppShell() {
   useEffect(() => setDrawer(false), [location.pathname])
   useEffect(() => setMobileSearch(false), [location.pathname])
 
-  useEffect(() => {
-    if (!drawer) return
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setDrawer(false)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      document.body.style.overflow = prev
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [drawer])
+  const drawerRef = useDialogFocus<HTMLElement>(drawer, () => setDrawer(false))
+  const logout = () => void signOut().then(() => navigate('/login', { replace: true }))
+    .catch(() => toast('Sign-out could not be confirmed. Check your connection and try again.', 'bad'))
 
   const items = [...WORKSPACE, ...SYSTEM].filter((i) => !(i.adminOnly && user?.role !== 'admin'))
   const isActive = (to: string) => {
@@ -106,11 +100,12 @@ export function AppShell() {
 
   return (
     <div className="min-h-full bg-transparent">
+      <a href="#panel-main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[80] focus:rounded-md focus:bg-panel focus:p-3">Skip to content</a>
       <Sidebar
         items={items}
         isActive={isActive}
         userRole={user?.role}
-        onSignOut={() => void signOut().then(() => navigate('/login'))}
+        onSignOut={logout}
       />
 
       <AnimatePresence>
@@ -128,6 +123,9 @@ export function AppShell() {
             <motion.aside
               key="drawer"
               role="dialog"
+              ref={drawerRef}
+              tabIndex={-1}
+              aria-modal="true"
               aria-label="Navigation"
               initial={{ x: '-102%' }}
               animate={{ x: 0 }}
@@ -139,7 +137,7 @@ export function AppShell() {
                 items={items}
                 isActive={isActive}
                 userRole={user?.role}
-                onSignOut={() => void signOut().then(() => navigate('/login'))}
+                onSignOut={logout}
                 onClose={() => setDrawer(false)}
               />
             </motion.aside>
@@ -152,6 +150,7 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setDrawer(true)}
+            aria-expanded={drawer}
             aria-label="Open navigation"
             className="grid h-9 w-9 shrink-0 place-items-center rounded-md border border-line text-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-ink lg:hidden"
           >
@@ -184,7 +183,7 @@ export function AppShell() {
             <ThemeToggle />
             <SystemPill />
             <NotificationBell />
-            <AccountMenu onSignOut={() => void signOut().then(() => navigate('/login'))} />
+            <AccountMenu onSignOut={logout} />
           </div>
         </header>
 
@@ -199,7 +198,7 @@ export function AppShell() {
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-[1360px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <main id="panel-main" tabIndex={-1} className="mx-auto w-full min-w-0 max-w-[1360px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <PageFade id={pageKey}>{outlet}</PageFade>
         </main>
 
@@ -377,20 +376,10 @@ function UserChip({ onSignOut }: { onSignOut: () => void }) {
 function SystemPill() {
   // Reflects the API's own readiness rather than inventing an uptime number.
   const [ok, setOk] = useState<boolean | null>(null)
-  useEffect(() => {
-    let alive = true
-    const check = () =>
-      fetch('/api/v1/ready')
-        .then((r) => r.ok)
-        .catch(() => false)
-        .then((v) => alive && setOk(v))
-    void check()
-    const t = setInterval(check, 30000)
-    return () => {
-      alive = false
-      clearInterval(t)
-    }
-  }, [])
+  usePoll(async signal => {
+    const ready = await api.get<{ status: string }>('/ready', signal).then(r => r.status === 'ready').catch(() => false)
+    if (!signal.aborted) setOk(ready)
+  }, 30000, true, 'ready')
 
   const label = ok === null ? 'Checking' : ok ? 'Operational' : 'Degraded'
   return (
@@ -533,15 +522,17 @@ function GlobalSearch({
     }
     let alive = true
     setLoading(true)
+    const controller = new AbortController()
     const t = window.setTimeout(() => {
       api
-        .get<VmList>(`/vms?scope=${scope}&q=${encodeURIComponent(q)}&limit=6`)
+        .get<VmList>(`/vms?scope=${scope}&q=${encodeURIComponent(q)}&limit=6`, controller.signal)
         .then((r) => alive && setVms(r.vms))
         .catch(() => alive && setVms([]))
         .finally(() => alive && setLoading(false))
     }, 220)
     return () => {
       alive = false
+      controller.abort()
       window.clearTimeout(t)
     }
   }, [query, scope])

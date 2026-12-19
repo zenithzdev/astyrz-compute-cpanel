@@ -65,7 +65,7 @@ function ChartFallback() {
 export function OverviewSection() {
   const { detail, reload } = useServer()
   const [points, setPoints] = useState<RrdPoint[]>([])
-  const [ops, setOps] = useState<Operation[]>([])
+  const ops = detail.recent_operations.slice(0, 6)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<'shutdown' | 'reboot' | null>(null)
@@ -75,23 +75,17 @@ export function OverviewSection() {
       .get<{ points: RrdPoint[] }>(`/vms/${detail.vm.id}/metrics?timeframe=hour`)
       .then((r) => setPoints(r.points))
       .catch((e) => setError(e instanceof Error ? e.message : 'Metrics unavailable'))
-    api
-      .get<{ operations: Operation[] }>(`/vms/${detail.vm.id}/operations`)
-      .then((r) => setOps(r.operations.slice(0, 6)))
-      .catch(() => setOps([]))
   }, [detail.vm.id])
 
   async function power(action: string) {
     setBusy(action)
     setError(null)
     // Close the dialog immediately: the request is queued server-side and the state badge
-    // updates from the 4 s poll. A failure still surfaces as an inline error note.
+    // updates from the status poll. A failure still surfaces as an inline error note.
     setConfirm(null)
     try {
       await api.post(`/vms/${detail.vm.id}/power`, { action, confirm: true })
       toast(`${action === 'start' ? 'Starting' : action} queued`, 'ok')
-      // Do not block the dialog on a full detail refetch (it also asks the guest agent):
-      // the 4 s poll in the layout publishes the hypervisor's real state as it changes.
       void reload()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Power action failed')
